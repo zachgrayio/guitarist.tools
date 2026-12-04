@@ -6,7 +6,9 @@ use std::sync::Arc;
 use tauri::State;
 
 use super::chain::RigParams;
-use super::engine::{LiveRigEngine, LiveRigStartConfig, LiveRigStatus};
+use super::engine::{
+    LiveRigDriverOption, LiveRigEngine, LiveRigStartConfig, LiveRigStatus, list_live_rig_drivers,
+};
 use super::pedals::PedalSpec;
 
 async fn blocking<T: Send + 'static>(
@@ -75,6 +77,11 @@ pub fn live_rig_set_input_channel(engine: State<'_, Arc<LiveRigEngine>>, channel
 }
 
 #[tauri::command]
+pub fn live_rig_set_output_pair(engine: State<'_, Arc<LiveRigEngine>>, pair: u32) {
+    engine.set_output_pair(pair);
+}
+
+#[tauri::command]
 pub fn live_rig_set_output_open(engine: State<'_, Arc<LiveRigEngine>>, open: bool) {
     engine.set_output_open(open);
 }
@@ -82,4 +89,9 @@ pub fn live_rig_set_output_open(engine: State<'_, Arc<LiveRigEngine>>, open: boo
 #[tauri::command]
 pub fn live_rig_status(engine: State<'_, Arc<LiveRigEngine>>) -> LiveRigStatus {
     engine.status()
+}
+
+#[tauri::command]
+pub fn live_rig_list_drivers() -> Vec<LiveRigDriverOption> {
+    list_live_rig_drivers()
 }

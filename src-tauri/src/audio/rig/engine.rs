@@ -6,17 +6,27 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+#[cfg(not(target_os = "windows"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(not(target_os = "windows"))]
 use cpal::{SampleFormat, Stream, StreamConfig};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use serde::{Deserialize, Serialize};
 
-use super::chain::{LoadedModel, MAX_BLOCK, RigChain, RigParams};
+#[cfg(target_os = "windows")]
+use super::asio::{AsioStream, try_open_asio_rig_stream};
+#[cfg(not(target_os = "windows"))]
+use super::chain::MAX_BLOCK;
+use super::chain::{LoadedModel, RigChain, RigParams};
 use super::convolver::Convolver;
 use super::pedals::{PedalChain, PedalSpec};
 use super::resampler::BRIDGE_LATENCY_SAMPLES;
 use super::ring::{DriftPolicy, SampleRing};
+#[cfg(target_os = "windows")]
+use super::wasapi::{WasapiStreams, open_wasapi_rig_streams};
+#[cfg(not(target_os = "windows"))]
 use crate::audio::devices::{is_guitar_interface_or_modeler, resolve_stream_spec, select_device};
+#[cfg(not(target_os = "windows"))]
 use crate::audio::hal::{device_nominal_sample_rate, native_driver_name, query_hal_latency};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -27,6 +37,52 @@ pub struct LiveRigStartConfig {
     pub buffer_frames: u32,
     /// Zero-based interface channel the guitar is plugged into.
     pub input_channel: u32,
+    /// Zero-based stereo output pair (`0` = Out 1–2, `1` = Out 3–4, etc.).
+    #[serde(default)]
+    pub output_pair: u32,
+    /// Optional driver override: `"auto"` (default), `"wasapi"`, or `"asio:<DriverName>"`.
+    #[serde(default)]
+    #[cfg_attr(
+        not(target_os = "windows"),
+        expect(
+            dead_code,
+            reason = "Driver selection is only consulted on Windows where ASIO and WASAPI coexist"
+        )
+    )]
+    pub driver: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveRigDriverOption {
+    pub id: String,
+    pub label: String,
+}
+
+/// Lists the live-rig audio drivers available on this machine (ASIO drivers + WASAPI on Windows).
+pub fn list_live_rig_drivers() -> Vec<LiveRigDriverOption> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut opts = Vec::new();
+        for drv in super::asio::list_asio_drivers() {
+            opts.push(LiveRigDriverOption {
+                id: format!("asio:{}", drv.name),
+                label: format!("{} (ASIO)", drv.name),
+            });
+        }
+        opts.push(LiveRigDriverOption {
+            id: "wasapi".into(),
+            label: "WASAPI (Windows Audio)".into(),
+        });
+        opts
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec![LiveRigDriverOption {
+            id: "native".into(),
+            label: native_driver_name().into(),
+        }]
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -37,6 +93,8 @@ pub struct LiveRigStartConfig {
 )]
 pub struct LiveRigStatus {
     pub running: bool,
+    /// Active driver identifier matching `LiveRigDriverOption.id` (e.g. `"asio:Universal Audio Volt"`, `"wasapi"`).
+    pub driver_id: String,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     /// False when the input looks like a built-in or generic mic (feedback risk into speakers).
@@ -56,6 +114,13 @@ pub struct LiveRigStatus {
     /// Zero-based interface channel the guitar is being read from.
     pub input_channel: u32,
     pub input_channels: u16,
+    /// Human-readable input channel names reported by the driver (ASIO), if available.
+    pub input_channel_names: Vec<String>,
+    /// Zero-based stereo output pair (`0` = Out 1–2, `1` = Out 3–4, etc.).
+    pub output_pair: u32,
+    pub output_channels: u16,
+    /// Human-readable output channel names reported by the driver (ASIO), if available.
+    pub output_channel_names: Vec<String>,
     pub output_open: bool,
     pub model_loaded: bool,
     /// The model's capture rate, when it differs from the device rate and is being resampled.
@@ -65,7 +130,7 @@ pub struct LiveRigStatus {
     pub unsupported_pedals: Vec<String>,
 }
 
-enum RigCommand {
+pub(super) enum RigCommand {
     Params(RigParams),
     Model(Option<Box<LoadedModel>>),
     Ir(Option<Box<Convolver>>),
@@ -74,7 +139,7 @@ enum RigCommand {
 }
 
 /// Replaced models/IRs, sent off the audio thread to be freed.
-enum Garbage {
+pub(super) enum Garbage {
     #[allow(dead_code)]
     Model(Box<LoadedModel>),
     #[allow(dead_code)]
@@ -94,16 +159,29 @@ enum OwnerCommand {
 }
 
 #[derive(Default)]
-struct Meters {
-    input_peak_bits: AtomicU32,
-    input_channel: AtomicU32,
+pub(super) struct Meters {
+    pub(super) input_peak_bits: AtomicU32,
+    pub(super) input_channel: AtomicU32,
+    pub(super) output_pair: AtomicU32,
+    /// Actual running callback block size in frames (may exceed requested on WASAPI/ALSA).
+    pub(super) buffer_frames: AtomicU32,
+    /// Last input callback frame count, used to adapt drift policy if the driver ignores requests.
+    pub(super) observed_in_frames: AtomicU32,
     /// Current input→output cushion in frames (grows after underruns).
-    cushion_frames: AtomicU32,
-    underruns: AtomicU64,
-    model_loaded: AtomicBool,
-    output_open: AtomicBool,
+    pub(super) cushion_frames: AtomicU32,
+    pub(super) underruns: AtomicU64,
+    pub(super) model_loaded: AtomicBool,
+    pub(super) output_open: AtomicBool,
 }
 
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+enum Running {
+    Asio(AsioStream),
+    Wasapi(WasapiStreams),
+}
+
+#[cfg(not(target_os = "windows"))]
 struct Running {
     _input: Stream,
     _output: Stream,
@@ -214,6 +292,11 @@ impl LiveRigEngine {
         self.meters.input_channel.store(channel, Ordering::Relaxed);
     }
 
+    /// Switches the stereo output pair (`0` = Out 1–2, `1` = Out 3–4, ...) without restarting.
+    pub fn set_output_pair(&self, pair: u32) {
+        self.meters.output_pair.store(pair, Ordering::Relaxed);
+    }
+
     /// Builds the pedal chain on the calling (command) thread, then hands it to audio.
     pub fn set_pedals(&self, specs: Vec<PedalSpec>) -> Result<(), String> {
         self.state
@@ -235,6 +318,11 @@ impl LiveRigEngine {
         if s.running {
             s.input_peak = f32::from_bits(self.meters.input_peak_bits.swap(0, Ordering::Relaxed));
             s.input_channel = self.meters.input_channel.load(Ordering::Relaxed);
+            s.output_pair = self.meters.output_pair.load(Ordering::Relaxed);
+            let actual_buf = self.meters.buffer_frames.load(Ordering::Relaxed);
+            if actual_buf > 0 {
+                s.buffer_frames = actual_buf;
+            }
             let cushion = f64::from(self.meters.cushion_frames.load(Ordering::Relaxed));
             s.cushion_ms = cushion / f64::from(s.sample_rate.max(1)) * 1000.0;
             s.latency_ms =
@@ -329,6 +417,8 @@ impl LiveRigEngine {
 }
 
 fn owner_loop(rx: Receiver<OwnerCommand>, meters: Arc<Meters>, garbage_tx: Sender<Garbage>) {
+    #[cfg(target_os = "windows")]
+    let _com = super::wasapi::ComGuard::init_mta();
     let mut running: Option<Running> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -352,6 +442,35 @@ fn owner_loop(rx: Receiver<OwnerCommand>, meters: Arc<Meters>, garbage_tx: Sende
     }
 }
 
+#[cfg(target_os = "windows")]
+fn open_rig_streams(
+    cfg: &LiveRigStartConfig,
+    meters: &Arc<Meters>,
+    garbage_tx: Sender<Garbage>,
+) -> Result<(Running, LiveRigStatus, Sender<RigCommand>), String> {
+    let driver = cfg.driver.as_deref().unwrap_or("auto");
+    if driver == "wasapi" {
+        let (streams, status, rig_tx) = open_wasapi_rig_streams(cfg, meters, garbage_tx)?;
+        return Ok((Running::Wasapi(streams), status, rig_tx));
+    }
+    if let Some(asio_name) = driver.strip_prefix("asio:") {
+        let (stream, status, rig_tx) =
+            try_open_asio_rig_stream(cfg, Some(asio_name), meters, garbage_tx)?;
+        return Ok((Running::Asio(stream), status, rig_tx));
+    }
+    // Auto: prefer native full-duplex ASIO when a matching hardware driver is connected (zero ring
+    // cushion, 48 kHz native clock, ~3–5 ms round-trip); fall back seamlessly to low-latency WASAPI.
+    match try_open_asio_rig_stream(cfg, None, meters, garbage_tx.clone()) {
+        Ok((stream, status, rig_tx)) => return Ok((Running::Asio(stream), status, rig_tx)),
+        Err(asio_err) => {
+            eprintln!("live rig ASIO unavailable ({asio_err}); falling back to WASAPI");
+        }
+    }
+    let (streams, status, rig_tx) = open_wasapi_rig_streams(cfg, meters, garbage_tx)?;
+    Ok((Running::Wasapi(streams), status, rig_tx))
+}
+
+#[cfg(not(target_os = "windows"))]
 fn open_rig_streams(
     cfg: &LiveRigStartConfig,
     meters: &Arc<Meters>,
@@ -402,6 +521,10 @@ fn open_rig_streams(
     let ring = SampleRing::new((policy.ceiling * 4).max(8192));
 
     meters.underruns.store(0, Ordering::Relaxed);
+    meters.buffer_frames.store(buffer_frames, Ordering::Relaxed);
+    meters
+        .observed_in_frames
+        .store(buffer_frames, Ordering::Relaxed);
     meters
         .cushion_frames
         .store(policy.target as u32, Ordering::Relaxed);
@@ -413,6 +536,7 @@ fn open_rig_streams(
     meters
         .input_channel
         .store(cfg.input_channel, Ordering::Relaxed);
+    meters.output_pair.store(cfg.output_pair, Ordering::Relaxed);
     let input_stream = build_input(
         &input,
         &in_spec.config,
@@ -457,12 +581,14 @@ fn open_rig_streams(
     );
     let status = LiveRigStatus {
         running: true,
+        driver_id: "native".into(),
         input_is_interface: is_guitar_interface_or_modeler(&in_name),
         input_device: Some(in_name),
         output_device: Some(out_name),
         sample_rate: sr,
         buffer_frames,
         input_channels: in_spec.config.channels,
+        output_channels: out_spec.config.channels,
         hardware_latency_ms: hal.round_trip_hardware_ms,
         ..LiveRigStatus::default()
     };
@@ -476,6 +602,7 @@ fn open_rig_streams(
     ))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn build_input(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -484,19 +611,31 @@ fn build_input(
     meters: Arc<Meters>,
 ) -> Result<Stream, String> {
     macro_rules! typed {
-        ($t:ty) => {
-            build_input_typed::<$t>(device, config, ring, meters)
+        ($t:ty, $cfg:expr) => {
+            build_input_typed::<$t>(device, $cfg, Arc::clone(&ring), Arc::clone(&meters))
         };
     }
-    match format {
-        SampleFormat::F32 => typed!(f32),
-        SampleFormat::I32 => typed!(i32),
-        SampleFormat::I16 => typed!(i16),
-        SampleFormat::U16 => typed!(u16),
+    let open = |cfg: &StreamConfig| match format {
+        SampleFormat::F32 => typed!(f32, cfg),
+        SampleFormat::I32 => typed!(i32, cfg),
+        SampleFormat::I16 => typed!(i16, cfg),
+        SampleFormat::U16 => typed!(u16, cfg),
         other => Err(format!("Unsupported input sample format: {other:?}")),
+    };
+    match open(config) {
+        Ok(stream) => Ok(stream),
+        Err(_) if matches!(config.buffer_size, cpal::BufferSize::Fixed(_)) => {
+            let fallback = StreamConfig {
+                buffer_size: cpal::BufferSize::Default,
+                ..*config
+            };
+            open(&fallback)
+        }
+        Err(e) => Err(e),
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn build_input_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -512,6 +651,10 @@ where
         .build_input_stream(
             *config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
+                let frames = (data.len() / channels) as u32;
+                if frames > 0 {
+                    meters.observed_in_frames.store(frames, Ordering::Relaxed);
+                }
                 let ch = (meters.input_channel.load(Ordering::Relaxed) as usize).min(channels - 1);
                 let mut peak = 0.0f32;
                 for raw in data.chunks_exact(channels) {
@@ -532,23 +675,23 @@ where
         .map_err(|e| format!("Could not open the audio input: {e}"))
 }
 
-struct OutputState {
-    ring: Arc<SampleRing>,
-    policy: DriftPolicy,
-    chain: RigChain,
-    rig_rx: Receiver<RigCommand>,
-    garbage_tx: Sender<Garbage>,
-    meters: Arc<Meters>,
-    started: bool,
+pub(super) struct OutputState {
+    pub(super) ring: Arc<SampleRing>,
+    pub(super) policy: DriftPolicy,
+    pub(super) chain: RigChain,
+    pub(super) rig_rx: Receiver<RigCommand>,
+    pub(super) garbage_tx: Sender<Garbage>,
+    pub(super) meters: Arc<Meters>,
+    pub(super) started: bool,
     /// Frames rendered since the streams opened; early hiccups don't grow the cushion.
-    rendered: u64,
-    warmup_frames: u64,
-    left: Vec<f32>,
-    right: Vec<f32>,
+    pub(super) rendered: u64,
+    pub(super) warmup_frames: u64,
+    pub(super) left: Vec<f32>,
+    pub(super) right: Vec<f32>,
 }
 
 impl OutputState {
-    fn apply_commands(&mut self) {
+    pub(super) fn apply_commands(&mut self) {
         while let Ok(cmd) = self.rig_rx.try_recv() {
             match cmd {
                 RigCommand::Params(p) => self.chain.set_params(p),
@@ -576,17 +719,27 @@ impl OutputState {
     }
 
     /// Fills `n` samples from the ring and runs the rig over them into `left` / `right`.
-    fn render(&mut self, n: usize) {
+    pub(super) fn render(&mut self, n: usize) {
+        let in_frames = self.meters.observed_in_frames.load(Ordering::Relaxed) as usize;
+        let actual_block = n.max(in_frames);
+        if self.policy.adapt_buffer(actual_block) {
+            self.meters
+                .buffer_frames
+                .store(actual_block as u32, Ordering::Relaxed);
+            self.meters
+                .cushion_frames
+                .store(self.policy.target as u32, Ordering::Relaxed);
+        }
         let fill = self.ring.len();
         if !self.started {
-            if fill < self.policy.target {
+            if fill < self.policy.target.max(n) {
                 self.left[..n].iter_mut().for_each(|s| *s = 0.0);
                 self.right[..n].iter_mut().for_each(|s| *s = 0.0);
                 return;
             }
             self.started = true;
         }
-        self.ring.skip(self.policy.excess(fill));
+        self.ring.skip(self.policy.excess_for_block(fill, n));
         let mut short = false;
         for s in &mut self.left[..n] {
             *s = self.ring.pop().unwrap_or_else(|| {
@@ -626,6 +779,7 @@ fn retire(tx: &Sender<Garbage>, item: Garbage) {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn build_output(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -646,6 +800,7 @@ fn build_output(
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn build_output_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -664,20 +819,20 @@ where
                 for frames in data.chunks_mut(channels * MAX_BLOCK) {
                     let n = frames.len() / channels;
                     state.render(n);
+                    let pair = state.meters.output_pair.load(Ordering::Relaxed) as usize;
+                    let left_ch = (pair * 2).min(channels.saturating_sub(1));
+                    let right_ch = (left_ch + 1).min(channels.saturating_sub(1));
                     for ((frame, &l), &r) in frames
                         .chunks_exact_mut(channels)
                         .zip(&state.left)
                         .zip(&state.right)
                     {
-                        // Outputs 1–2 carry the rig; a mono output gets the sum.
-                        match frame {
-                            [only] => *only = T::from_sample(f32::midpoint(l, r)),
-                            [first, second, rest @ ..] => {
-                                *first = T::from_sample(l);
-                                *second = T::from_sample(r);
-                                rest.fill(silence);
-                            }
-                            [] => {}
+                        frame.fill(silence);
+                        if channels == 1 {
+                            frame[0] = T::from_sample(f32::midpoint(l, r));
+                        } else {
+                            frame[left_ch] = T::from_sample(l);
+                            frame[right_ch] = T::from_sample(r);
                         }
                     }
                 }
@@ -722,6 +877,8 @@ mod tests {
                 output_device: None,
                 buffer_frames: 64,
                 input_channel: 0,
+                output_pair: 0,
+                driver: None,
             })
             .expect("start");
         println!("started: {status:?}");
@@ -753,13 +910,15 @@ mod tests {
                 params: std::collections::HashMap::default(),
             }])
             .unwrap();
-        for frames in [64u32, 32, 128, 256] {
+        for frames in [64u32, 32, 16, 8, 128, 256] {
             let started = engine
                 .start(LiveRigStartConfig {
                     input_device: None,
                     output_device: None,
                     buffer_frames: frames,
                     input_channel: 0,
+                    output_pair: 0,
+                    driver: None,
                 })
                 .expect("start");
             thread::sleep(std::time::Duration::from_secs(2));
