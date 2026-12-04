@@ -42,7 +42,8 @@
 
   /* Label beside its control so every item in the row shares one centre line. */
   .field,
-  .trim {
+  .trim,
+  .gate {
     display: flex;
     align-items: center;
     gap: var(--space-2);
@@ -51,19 +52,59 @@
     white-space: nowrap;
   }
 
-  .trim {
+  .trim,
+  .gate {
     font-variant-numeric: tabular-nums;
   }
 
-  .trim input {
-    inline-size: 8rem;
+  .trim input,
+  .gate input {
+    inline-size: 6.5rem;
   }
 
   /* Fixed width so the dB readout changing length never nudges the slider. */
-  .trimValue {
+  .trimValue,
+  .gateValue {
     display: inline-block;
     min-inline-size: 4.5em;
     text-align: end;
+  }
+
+  .gateLabel {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
+
+  .gateLed {
+    inline-size: 0.45rem;
+    block-size: 0.45rem;
+    border-radius: var(--radius-full);
+    transition: background-color 100ms ease, opacity 100ms ease;
+  }
+
+  .gateLedOff {
+    background: var(--text-secondary);
+    opacity: 0.35;
+  }
+
+  .gateLedOpen {
+    background: var(--status-success);
+    opacity: 0.85;
+  }
+
+  .gateLedClamping {
+    background: var(--status-warning);
+    opacity: 1;
+  }
+
+  /* Active input noise gate threshold marker on the -60…0 dBFS meter. */
+  .meterGate {
+    position: absolute;
+    inset-block: 0;
+    inline-size: 2px;
+    background: var(--status-warning);
+    opacity: 0.85;
   }
 
   /* The expected input peak (-12 dBFS): aim the loudest playing at this mark. */

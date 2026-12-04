@@ -4,6 +4,10 @@ import {
   assessInputLevel,
   classifyMonitorLatency,
   EXPECTED_INPUT_METER_POS,
+  gateThresholdToMeterPos,
+  INPUT_GATE_MAX_DB,
+  INPUT_GATE_MIN_DB,
+  isInputGateEnabled,
   MONITOR_TRIM_MAX_DB,
   MONITOR_TRIM_MIN_DB,
 } from '../../audio/liveMonitorMath';
@@ -140,6 +144,9 @@ function NativeLiveInputPanel({ board }: { board: PedalboardConfig }) {
   const toggle = () => void (isOn ? rig.stop() : rig.start(board));
   const meter = peakToMeter(snap.rig?.inputPeak ?? 0);
   const clipping = (snap.rig?.inputPeak ?? 0) >= 0.98;
+  const gateEnabled = isInputGateEnabled(snap.inputGateDb);
+  const gateClamping = snap.status === 'live' && gateEnabled && Boolean(snap.rig?.inputGateClamping);
+  const gateMeterPos = gateThresholdToMeterPos(snap.inputGateDb);
   const alert = describeAlert(snap, t);
   const latencyTier = snap.status === 'live' && snap.rig ? classifyMonitorLatency(snap.rig.latencyMs) : null;
   const latencyTooltip = describeLatencyTooltip(snap);
@@ -211,6 +218,9 @@ function NativeLiveInputPanel({ board }: { board: PedalboardConfig }) {
               className={`${styles.meterFill} ${clipping ? styles.meterClip : ''}`}
               style={{ transform: `scaleX(${meter})` }}
             />
+            {gateMeterPos !== null && (
+              <div className={styles.meterGate} style={{ insetInlineStart: `${gateMeterPos * 100}%` }} />
+            )}
             <div className={styles.meterTarget} style={{ insetInlineStart: `${EXPECTED_INPUT_METER_POS * 100}%` }} />
           </div>
           <label className={styles.trim}>
@@ -225,6 +235,39 @@ function NativeLiveInputPanel({ board }: { board: PedalboardConfig }) {
             />
             <span className={styles.trimValue}>
               {t('rig.live.dbValue', { value: `${snap.trimDb > 0 ? '+' : ''}${snap.trimDb.toFixed(1)}` })}
+            </span>
+          </label>
+          <label className={styles.gate} title={t('rig.live.gateHint')}>
+            <span className={styles.gateLabel}>
+              <span
+                className={`${styles.gateLed} ${
+                  !gateEnabled
+                    ? styles.gateLedOff
+                    : gateClamping
+                      ? styles.gateLedClamping
+                      : styles.gateLedOpen
+                }`}
+                aria-hidden="true"
+              />
+              {t('rig.live.gate')}
+            </span>
+            <input
+              type="range"
+              min={INPUT_GATE_MIN_DB}
+              max={INPUT_GATE_MAX_DB}
+              step={1}
+              value={snap.inputGateDb}
+              aria-valuetext={
+                gateEnabled
+                  ? t('rig.live.dbValue', { value: `${snap.inputGateDb}` })
+                  : t('rig.live.gateOff')
+              }
+              onChange={(e) => rig.setInputGateDb(Number(e.target.value))}
+            />
+            <span className={styles.gateValue}>
+              {gateEnabled
+                ? t('rig.live.dbValue', { value: `${snap.inputGateDb}` })
+                : t('rig.live.gateOff')}
             </span>
           </label>
           <Button

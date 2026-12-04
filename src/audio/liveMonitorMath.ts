@@ -2,6 +2,17 @@
 export const MONITOR_TRIM_MIN_DB = -12;
 export const MONITOR_TRIM_MAX_DB = 12;
 
+/** Front-of-chain input noise gate range (Neural DSP-style), in dBFS. */
+export const INPUT_GATE_MIN_DB = -90;
+export const INPUT_GATE_MAX_DB = -20;
+/** Thresholds at or below this value bypass the gate completely. */
+export const INPUT_GATE_OFF_DB = -89;
+/**
+ * Sane guitar DI default: silences typical interface & pickup hum (-75 to -60 dBFS)
+ * before pedals/amp while preserving light clean picking and natural sustain on -12 dBFS inputs.
+ */
+export const DEFAULT_INPUT_GATE_DB = -56;
+
 export type MonitorLatencyTier = 'tight' | 'playable' | 'noticeable';
 
 /** Guitarists feel delay past ~10 ms; past ~20 ms it gets in the way of playing. */
@@ -14,6 +25,24 @@ export function classifyMonitorLatency(latencyMs: number): MonitorLatencyTier {
 export function clampTrimDb(db: number): number {
   if (!Number.isFinite(db)) return 0;
   return Math.min(MONITOR_TRIM_MAX_DB, Math.max(MONITOR_TRIM_MIN_DB, db));
+}
+
+export function clampInputGateDb(db: number): number {
+  if (!Number.isFinite(db)) return DEFAULT_INPUT_GATE_DB;
+  return Math.min(INPUT_GATE_MAX_DB, Math.max(INPUT_GATE_MIN_DB, Math.round(db)));
+}
+
+export function isInputGateEnabled(db: number): boolean {
+  return Number.isFinite(db) && db > INPUT_GATE_OFF_DB;
+}
+
+/**
+ * Maps an active gate threshold onto the input meter's 0–1 scale (-60…0 dBFS),
+ * or returns `null` when the gate is off or below the meter floor.
+ */
+export function gateThresholdToMeterPos(db: number): number | null {
+  if (!isInputGateEnabled(db) || db < -60) return null;
+  return Math.min(1, Math.max(0, (db + 60) / 60));
 }
 
 /** Peak level the rigs are voiced for: the bundled DI clips peak around -14 to -12 dBFS. */

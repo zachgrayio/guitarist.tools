@@ -3,12 +3,13 @@ import { createDefaultPedalboard, createPedalInstance } from '../domain/pedalboa
 import { buildPedalSpecs, buildRigParams, normalizeBufferFrames, peakToMeter } from './nativeLiveRig';
 
 describe('buildRigParams', () => {
-  it('copies the amp settings and clamps trim', () => {
+  it('copies the amp settings and clamps trim and input gate', () => {
     const board = createDefaultPedalboard();
     board.nam = { ...board.nam, inputDb: 2, outputDb: -3, bass: 70, eqEnabled: true, cabEnabled: false };
-    const params = buildRigParams(board, 30);
+    const params = buildRigParams(board, 30, -45);
     expect(params).toMatchObject({
       trimDb: 12,
+      inputGateDb: -45,
       namEnabled: board.nam.enabled,
       inputDb: 2,
       outputDb: -3,
@@ -17,6 +18,9 @@ describe('buildRigParams', () => {
       cabEnabled: false,
       volume: 0.85,
     });
+    expect(buildRigParams(board, 0).inputGateDb).toBe(-56);
+    expect(buildRigParams(board, 0, -150).inputGateDb).toBe(-90);
+    expect(buildRigParams(board, 0, -5).inputGateDb).toBe(-20);
   });
 });
 

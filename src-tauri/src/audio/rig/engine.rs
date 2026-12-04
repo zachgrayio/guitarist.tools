@@ -122,6 +122,8 @@ pub struct LiveRigStatus {
     /// Human-readable output channel names reported by the driver (ASIO), if available.
     pub output_channel_names: Vec<String>,
     pub output_open: bool,
+    /// True while the front-of-chain input noise gate is actively clamping noise.
+    pub input_gate_clamping: bool,
     pub model_loaded: bool,
     /// The model's capture rate, when it differs from the device rate and is being resampled.
     pub model_sample_rate: Option<f64>,
@@ -172,6 +174,7 @@ pub(super) struct Meters {
     pub(super) underruns: AtomicU64,
     pub(super) model_loaded: AtomicBool,
     pub(super) output_open: AtomicBool,
+    pub(super) input_gate_clamping: AtomicBool,
 }
 
 #[cfg(target_os = "windows")]
@@ -329,6 +332,7 @@ impl LiveRigEngine {
                 ((s.hardware_latency_ms + s.cushion_ms + s.resample_ms) * 10.0).round() / 10.0;
             s.underruns = self.meters.underruns.load(Ordering::Relaxed);
             s.output_open = self.meters.output_open.load(Ordering::Relaxed);
+            s.input_gate_clamping = self.meters.input_gate_clamping.load(Ordering::Relaxed);
             s.model_loaded = self.meters.model_loaded.load(Ordering::Relaxed);
         }
         s
@@ -530,6 +534,7 @@ fn open_rig_streams(
         .store(policy.target as u32, Ordering::Relaxed);
     meters.input_peak_bits.store(0, Ordering::Relaxed);
     meters.output_open.store(false, Ordering::Relaxed);
+    meters.input_gate_clamping.store(false, Ordering::Relaxed);
     meters.model_loaded.store(false, Ordering::Relaxed);
 
     let (rig_tx, rig_rx) = bounded::<RigCommand>(32);
@@ -761,6 +766,9 @@ impl OutputState {
         }
         self.chain
             .process_stereo(&mut self.left[..n], &mut self.right[..n]);
+        self.meters
+            .input_gate_clamping
+            .store(self.chain.is_input_gate_clamping(), Ordering::Relaxed);
         if let Some(old) = self.chain.take_retired_pedals() {
             retire(&self.garbage_tx, Garbage::Pedals(old));
         }

@@ -1,5 +1,5 @@
 import type { PedalboardConfig } from '../domain/pedalboard';
-import { clampTrimDb } from './liveMonitorMath';
+import { clampInputGateDb, clampTrimDb, DEFAULT_INPUT_GATE_DB } from './liveMonitorMath';
 import { loadCabinetIrBytes, loadNamModelJson } from './namLibraryDb';
 import { loadNativeAudioPrefs } from './nativeRhythmBridge';
 
@@ -25,6 +25,8 @@ export interface NativeRigStatus {
   outputChannels: number;
   outputChannelNames: string[];
   outputOpen: boolean;
+  /** True while the front-of-chain input noise gate is actively clamping noise. */
+  inputGateClamping?: boolean;
   modelLoaded: boolean;
   modelSampleRate: number | null;
   underruns: number;
@@ -41,6 +43,7 @@ export interface NativePedalSpec {
 /** Mirrors `RigParams` in `src-tauri/src/audio/rig/chain.rs`. */
 export interface NativeRigParams {
   trimDb: number;
+  inputGateDb: number;
   namEnabled: boolean;
   inputDb: number;
   outputDb: number;
@@ -66,6 +69,7 @@ export interface NativeLiveRigSnapshot {
   /** Amp/IR load problems; the rig keeps running without them. */
   loadError: string | null;
   trimDb: number;
+  inputGateDb: number;
   inputChannel: number;
   outputPair: number;
   /** Selected driver id (`"asio:<DriverName>"` or `"wasapi"`), or `null` to auto-detect on start. */
@@ -84,6 +88,7 @@ export interface NativeLiveRigSnapshot {
 const LIVE_VOLUME = 0.85;
 const POLL_MS = 125;
 const STORAGE_TRIM_DB = 'gt_live_rig_trim_db';
+const STORAGE_INPUT_GATE_DB = 'gt_live_rig_input_gate_db';
 const STORAGE_CHANNEL = 'gt_live_rig_input_channel';
 const STORAGE_OUTPUT_PAIR = 'gt_live_rig_output_pair';
 const STORAGE_BUFFER = 'gt_live_rig_buffer_frames';
@@ -101,10 +106,15 @@ export function normalizeBufferFrames(value: number): number {
   return (LIVE_BUFFER_OPTIONS as readonly number[]).includes(value) ? value : DEFAULT_LIVE_BUFFER;
 }
 
-export function buildRigParams(board: PedalboardConfig, trimDb: number): NativeRigParams {
+export function buildRigParams(
+  board: PedalboardConfig,
+  trimDb: number,
+  inputGateDb: number = DEFAULT_INPUT_GATE_DB,
+): NativeRigParams {
   const { nam } = board;
   return {
     trimDb: clampTrimDb(trimDb),
+    inputGateDb: clampInputGateDb(inputGateDb),
     namEnabled: nam.enabled,
     inputDb: nam.inputDb,
     outputDb: nam.outputDb,
@@ -202,6 +212,7 @@ export class NativeLiveRig {
     rig: null,
     loadError: null,
     trimDb: clampTrimDb(readNumber(STORAGE_TRIM_DB, 0)),
+    inputGateDb: clampInputGateDb(readNumber(STORAGE_INPUT_GATE_DB, DEFAULT_INPUT_GATE_DB)),
     inputChannel: Math.max(0, Math.round(readNumber(STORAGE_CHANNEL, 0))),
     outputPair: Math.max(0, Math.round(readNumber(STORAGE_OUTPUT_PAIR, 0))),
     driver: readOptionalString(STORAGE_DRIVER),
@@ -238,7 +249,9 @@ export class NativeLiveRig {
     this.update({ status: 'connecting', error: null, loadError: null, awaitingHeadphones: false, heldPeak: 0 });
     try {
       const prefs = loadNativeAudioPrefs();
-      await invoke('live_rig_set_params', { params: buildRigParams(board, this.snapshot.trimDb) });
+      await invoke('live_rig_set_params', {
+        params: buildRigParams(board, this.snapshot.trimDb, this.snapshot.inputGateDb),
+      });
       const rig = await this.openStreams(
         this.snapshot.inputDevice ?? prefs.inputDevice,
         this.snapshot.outputDevice ?? prefs.outputDevice,
@@ -356,7 +369,20 @@ export class NativeLiveRig {
     writeNumber(STORAGE_TRIM_DB, trimDb);
     this.update({ trimDb });
     if (this.board && this.snapshot.status === 'live') {
-      void invoke('live_rig_set_params', { params: buildRigParams(this.board, trimDb) });
+      void invoke('live_rig_set_params', {
+        params: buildRigParams(this.board, trimDb, this.snapshot.inputGateDb),
+      });
+    }
+  }
+
+  public setInputGateDb(db: number): void {
+    const inputGateDb = clampInputGateDb(db);
+    writeNumber(STORAGE_INPUT_GATE_DB, inputGateDb);
+    this.update({ inputGateDb });
+    if (this.board && this.snapshot.status === 'live') {
+      void invoke('live_rig_set_params', {
+        params: buildRigParams(this.board, this.snapshot.trimDb, inputGateDb),
+      });
     }
   }
 
@@ -381,7 +407,9 @@ export class NativeLiveRig {
     const session = this.session;
     const sampleRate = this.snapshot.rig.sampleRate;
     try {
-      await invoke('live_rig_set_params', { params: buildRigParams(board, this.snapshot.trimDb) });
+      await invoke('live_rig_set_params', {
+        params: buildRigParams(board, this.snapshot.trimDb, this.snapshot.inputGateDb),
+      });
       const pedals = buildPedalSpecs(board);
       const pedalsSig = JSON.stringify(pedals);
       if (pedalsSig !== this.sentPedalsSig) {

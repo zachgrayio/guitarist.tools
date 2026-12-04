@@ -9,6 +9,7 @@ pub mod compressor;
 pub mod convolver;
 pub mod engine;
 pub mod filters;
+pub mod gate;
 pub mod modulation;
 pub mod pedals;
 pub mod resampler;

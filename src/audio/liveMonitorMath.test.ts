@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { assessInputLevel, classifyMonitorLatency, clampTrimDb } from './liveMonitorMath';
+import {
+  assessInputLevel,
+  clampInputGateDb,
+  clampTrimDb,
+  classifyMonitorLatency,
+  DEFAULT_INPUT_GATE_DB,
+  gateThresholdToMeterPos,
+  isInputGateEnabled,
+} from './liveMonitorMath';
 
 describe('classifyMonitorLatency', () => {
   it('buckets by feel', () => {
@@ -16,6 +24,29 @@ describe('clampTrimDb', () => {
     expect(clampTrimDb(-40)).toBe(-12);
     expect(clampTrimDb(3.5)).toBe(3.5);
     expect(clampTrimDb(Number.NaN)).toBe(0);
+  });
+});
+
+describe('input noise gate math', () => {
+  it('clamps threshold to -90…-20 dB and falls back to the sane default on bad input', () => {
+    expect(clampInputGateDb(-120)).toBe(-90);
+    expect(clampInputGateDb(0)).toBe(-20);
+    expect(clampInputGateDb(-48.4)).toBe(-48);
+    expect(clampInputGateDb(Number.NaN)).toBe(DEFAULT_INPUT_GATE_DB);
+  });
+
+  it('treats -89 dB and below as bypassed', () => {
+    expect(isInputGateEnabled(-90)).toBe(false);
+    expect(isInputGateEnabled(-89)).toBe(false);
+    expect(isInputGateEnabled(-88)).toBe(true);
+    expect(isInputGateEnabled(DEFAULT_INPUT_GATE_DB)).toBe(true);
+  });
+
+  it('maps active thresholds within -60…0 dBFS onto the meter', () => {
+    expect(gateThresholdToMeterPos(-90)).toBeNull();
+    expect(gateThresholdToMeterPos(-65)).toBeNull();
+    expect(gateThresholdToMeterPos(-60)).toBe(0);
+    expect(gateThresholdToMeterPos(-30)).toBeCloseTo(0.5, 5);
   });
 });
 

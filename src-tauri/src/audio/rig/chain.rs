@@ -1,7 +1,7 @@
 //! The live rig's DSP, mirroring the browser chain (`src/audio/pedalboardGraph.ts` and
 //! `src/audio/namWorklet.ts`) for amp + NAM + cab:
 //!
-//!   trim → pre-amp pedals
+//!   trim → input noise gate → pre-amp pedals
 //!   → [NAM on: input gain → gate → NAM → ×output gain×loudness → clamp → DC block → fade-in
 //!      → post-EQ → cab IR + polish (or a 5.2 kHz safety low-pass while no IR)]
 //!     [NAM off: 7.2 kHz low-pass]
@@ -15,10 +15,16 @@ use serde::Deserialize;
 use super::compressor::{Compressor, CompressorSettings};
 use super::convolver::Convolver;
 use super::filters::{Biquad, BiquadKind, DcBlocker};
+use super::gate::{DEFAULT_INPUT_GATE_DB, INPUT_GATE_MIN_DB, InputNoiseGate};
 use super::pedals::PedalChain;
 use super::resampler::RateBridge;
 
-/// Mirrors `NamConfig` plus the live trim and volume. Sent from the UI whenever the rig changes.
+const fn default_input_gate_db_off() -> f32 {
+    INPUT_GATE_MIN_DB
+}
+
+/// Mirrors `NamConfig` plus the live trim, front-end input noise gate, and volume. Sent from the
+/// UI whenever the rig changes.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[expect(
@@ -27,6 +33,9 @@ use super::resampler::RateBridge;
 )]
 pub struct RigParams {
     pub trim_db: f32,
+    /// Front-of-chain input noise gate threshold in dBFS (`<= -89` = Off).
+    #[serde(default = "default_input_gate_db_off")]
+    pub input_gate_db: f32,
     pub nam_enabled: bool,
     pub input_db: f32,
     pub output_db: f32,
@@ -44,6 +53,7 @@ impl Default for RigParams {
     fn default() -> Self {
         Self {
             trim_db: 0.0,
+            input_gate_db: DEFAULT_INPUT_GATE_DB,
             nam_enabled: true,
             input_db: 0.0,
             output_db: 0.0,
@@ -135,6 +145,7 @@ pub struct RigChain {
     model: Option<Box<LoadedModel>>,
     ir: Option<Box<Convolver>>,
     trim: f32,
+    input_gate: InputNoiseGate,
     input_gain: f32,
     output_gain: f32,
     gate_threshold: f32,
@@ -170,6 +181,7 @@ impl RigChain {
             model: None,
             ir: None,
             trim: 1.0,
+            input_gate: InputNoiseGate::new(sample_rate),
             input_gain: 1.0,
             output_gain: 1.0,
             gate_threshold: 0.0,
@@ -209,6 +221,7 @@ impl RigChain {
     pub fn set_params(&mut self, p: RigParams) {
         let sr = f64::from(self.sample_rate);
         self.trim = db_to_gain(p.trim_db.clamp(-12.0, 12.0));
+        self.input_gate.set_threshold_db(p.input_gate_db);
         self.input_gain = db_to_gain(p.input_db.clamp(-24.0, 24.0));
         self.output_gain = db_to_gain(p.output_db.clamp(-24.0, 24.0));
         self.gate_threshold = if p.gate_threshold_db <= -79.0 {
@@ -269,6 +282,12 @@ impl RigChain {
         self.gate_target = if open { 1.0 } else { 0.0 };
     }
 
+    /// True while the front-of-chain input noise gate is actively attenuating the input.
+    #[must_use]
+    pub const fn is_input_gate_clamping(&self) -> bool {
+        self.input_gate.is_clamping()
+    }
+
     /// Processes mono input in `left` (at most `MAX_BLOCK` samples); writes the stereo result to
     /// `left` and `right`.
     pub fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) {
@@ -326,7 +345,8 @@ impl RigChain {
     fn process_mono_section(&mut self, io: &mut [f32]) {
         let p = self.params;
         for s in io.iter_mut() {
-            *s = self.pedals.process_pre(*s * self.trim);
+            let gated = self.input_gate.process(*s * self.trim);
+            *s = self.pedals.process_pre(gated);
         }
 
         if p.nam_enabled {
@@ -601,6 +621,40 @@ mod tests {
     fn rejects_garbage_model_json() {
         assert!(LoadedModel::from_json("{\"nope\":1}", 48_000.0).is_err());
         assert!(LoadedModel::from_json("not json", 48_000.0).is_err());
+    }
+
+    #[test]
+    fn input_gate_silences_hum_before_pre_amp_pedals() {
+        let measure_tail_ac = |input_gate_db: f32| {
+            let mut chain = open_chain(RigParams {
+                nam_enabled: false,
+                input_gate_db,
+                ..RigParams::default()
+            });
+            chain.set_pedals(board(&[("metal-dist", "pre")]));
+            let mut hum = sine(60.0, db_to_gain(-64.0), 48_000);
+            chain.process_block(&mut hum);
+            let tail = &hum[36_000..];
+            let (min, max) = tail
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &s| {
+                    (lo.min(s), hi.max(s))
+                });
+            ((max - min) * 0.5, chain.is_input_gate_clamping())
+        };
+
+        let (ungated_ac, ungated_clamping) = measure_tail_ac(INPUT_GATE_MIN_DB);
+        let (gated_ac, gated_clamping) = measure_tail_ac(-50.0);
+        assert!(!ungated_clamping);
+        assert!(gated_clamping);
+        assert!(
+            ungated_ac > 0.01,
+            "expected pre-amp distortion to amplify ungated hum, got {ungated_ac}"
+        );
+        assert!(
+            gated_ac < 1e-4,
+            "expected input gate to silence hum before pre-amp distortion, got {gated_ac}"
+        );
     }
 
     #[test]

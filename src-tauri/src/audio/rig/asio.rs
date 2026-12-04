@@ -619,6 +619,10 @@ unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_proces
         state
             .chain
             .process_stereo(&mut state.left[..n], &mut state.right[..n]);
+        state
+            .meters
+            .input_gate_clamping
+            .store(state.chain.is_input_gate_clamping(), Ordering::Relaxed);
         if let Some(old) = state.chain.take_retired_pedals() {
             retire(&state.garbage_tx, Garbage::Pedals(old));
         }
@@ -1201,6 +1205,7 @@ fn run_asio_session(
     meters.cushion_frames.store(0, Ordering::Relaxed);
     meters.input_peak_bits.store(0, Ordering::Relaxed);
     meters.output_open.store(false, Ordering::Relaxed);
+    meters.input_gate_clamping.store(false, Ordering::Relaxed);
     meters.model_loaded.store(false, Ordering::Relaxed);
     meters
         .input_channel

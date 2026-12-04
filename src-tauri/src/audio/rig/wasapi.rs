@@ -295,6 +295,7 @@ pub(super) fn open_wasapi_rig_streams(
         .store(policy.target as u32, Ordering::Relaxed);
     meters.input_peak_bits.store(0, Ordering::Relaxed);
     meters.output_open.store(false, Ordering::Relaxed);
+    meters.input_gate_clamping.store(false, Ordering::Relaxed);
     meters.model_loaded.store(false, Ordering::Relaxed);
     meters
         .input_channel
