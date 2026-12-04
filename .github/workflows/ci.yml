@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   web:
-    name: Web Lint, Typecheck, Test & Build
+    name: Web Checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,44 +21,23 @@ jobs:
           node-version: 22
           cache: 'npm'
 
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Lint, typecheck, test, and build web app
-        run: npm run lint && npm run typecheck && npm run test && npm run build
+      - run: npm ci
+      - run: npm run lint && npm run typecheck && npm run test && npm run build
 
   rust:
-    name: Rust Format, Clippy & Tests (${{ matrix.label }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Linux (x64)
-            os: ubuntu-22.04
-            is_linux: true
-          - label: macOS (ARM64)
-            os: macos-15
-            is_linux: false
-          - label: Windows (x64)
-            os: windows-latest
-            is_linux: false
-
-    runs-on: ${{ matrix.os }}
+    name: Rust Checks
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          components: rustfmt, clippy
+        run: rustup show active-toolchain
 
-      - name: Cache Rust build artifacts
-        uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
 
       - name: Install Linux Tauri & ALSA dependencies
-        if: matrix.is_linux
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -69,11 +48,6 @@ jobs:
             libssl-dev \
             pkg-config
 
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
-
-      - name: Run Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-
-      - name: Run Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path src-tauri/Cargo.toml

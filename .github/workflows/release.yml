@@ -97,10 +97,9 @@ jobs:
           cache: 'npm'
 
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          targets: ${{ matrix.target }}
-          components: rustfmt, clippy
+        run: |
+          rustup show active-toolchain
+          rustup target add ${{ matrix.target }}
 
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
