@@ -24,7 +24,7 @@ use windows::core::{GUID, HRESULT, PCWSTR, PWSTR};
 
 use super::chain::{MAX_BLOCK, RigChain};
 use super::engine::{Garbage, LiveRigStartConfig, LiveRigStatus, Meters, RigCommand};
-use crate::audio::devices::is_guitar_interface_or_modeler;
+use crate::devices::is_guitar_interface_or_modeler;
 
 // ASIO error codes
 const ASE_OK: i32 = 0;

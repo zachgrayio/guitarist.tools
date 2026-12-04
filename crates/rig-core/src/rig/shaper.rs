@@ -1,6 +1,7 @@
-//! Drive-pedal clipping, matching the browser chain's `WaveShaperNode`s:
-//! the same 2048-point curve (`makeClippingCurve` in `pedalboardGraph.ts`), the Web Audio curve
-//! lookup (linear interpolation, clamped ends), and 2× / 4× oversampling to keep aliasing down.
+//! Drive-pedal clipping matching the browser chain's `WaveShaperNode`s.
+//!
+//! Uses the same 2048-point curve (`makeClippingCurve` in `pedalboardGraph.ts`), linearly
+//! interpolated lookup with clamped ends, and 2x/4x oversampling to reduce aliasing.
 
 const CURVE_LEN: usize = 2048;
 

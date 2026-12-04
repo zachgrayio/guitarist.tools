@@ -1399,13 +1399,11 @@ dependencies = [
 name = "guitarist-tools-desktop"
 version = "2.10.2"
 dependencies = [
- "coreaudio-sys",
  "cpal",
  "crossbeam-channel",
  "flate2",
- "nam-rs",
- "realfft",
  "reqwest",
+ "rig-core",
  "serde",
  "serde_json",
  "sha2",
@@ -1413,7 +1411,6 @@ dependencies = [
  "tar",
  "tauri",
  "tauri-build",
- "windows 0.101.0",
  "zip",
 ]
 
@@ -3090,6 +3087,20 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
+]
+
+[[package]]
+name = "rig-core"
+version = "0.1.0"
+dependencies = [
+ "coreaudio-sys",
+ "cpal",
+ "crossbeam-channel",
+ "nam-rs",
+ "realfft",
+ "serde",
+ "symphonia",
+ "windows 0.101.0",
 ]
 
 [[package]]

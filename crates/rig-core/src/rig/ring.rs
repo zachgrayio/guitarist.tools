@@ -30,6 +30,10 @@ impl SampleRing {
         w.wrapping_sub(r)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Producer: appends one sample. Returns false (dropping it) when the ring is full.
     pub fn push(&self, sample: f32) -> bool {
         let w = self.write_pos.load(Ordering::Relaxed);
@@ -91,6 +95,7 @@ impl DriftPolicy {
     }
 
     /// One more buffer of cushion after an underrun, until the maximum.
+    #[must_use]
     pub fn grown(self) -> Self {
         let target = (self.target + self.buffer).min(self.buffer * (1 + MAX_EXTRA_BUFFERS));
         Self {

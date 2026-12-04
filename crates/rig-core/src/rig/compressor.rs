@@ -1,9 +1,9 @@
-//! Compressor modelled on Web Audio's `DynamicsCompressorNode` as Chromium implements it
-//! (`DynamicsCompressorKernel`): the same static curve, which is linear up to the threshold, then
-//! an exponential knee from the threshold to threshold + knee (in linear amplitude), then a
-//! constant ratio, and the same automatic makeup gain, (1 / curve gain at 0 dBFS)^0.6. The
-//! detector is a simpler peak envelope, and Chromium's 6 ms look-ahead is left out to keep live
-//! latency down, so attacks are a little less tamed than in the browser.
+//! Compressor modelled on Web Audio's `DynamicsCompressorNode`.
+//!
+//! Uses Chromium's `DynamicsCompressorKernel` static curve (linear up to threshold, exponential
+//! knee from threshold to threshold + knee in linear amplitude, constant ratio) and automatic
+//! makeup gain `(1 / curve gain at 0 dBFS)^0.6`. The detector is a peak envelope without Chromium's
+//! 6 ms look-ahead to keep live latency low.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompressorSettings {

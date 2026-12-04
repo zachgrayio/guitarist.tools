@@ -1,7 +1,7 @@
-//! Biquads computed exactly as the Web Audio spec's `BiquadFilterNode` does, so the desktop live
-//! rig sounds like the browser chain it mirrors. Two spec conventions differ from the RBJ cookbook:
-//! lowpass/highpass `q` is a resonance in dB (linear Q = 10^(q/20)), and shelves ignore `q`
-//! (fixed slope S = 1). Peaking uses a plain linear Q.
+//! Biquad filters matching the Web Audio spec's `BiquadFilterNode`.
+//!
+//! Two spec conventions differ from the RBJ cookbook: lowpass/highpass `q` is a resonance in dB
+//! (linear `Q = 10^(q/20)`), and shelves ignore `q` (fixed slope `S = 1`). Peaking uses linear Q.
 
 use std::f64::consts::PI;
 

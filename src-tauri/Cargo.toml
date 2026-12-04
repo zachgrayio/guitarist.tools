@@ -15,38 +15,17 @@ tauri-build = { version = "2.8", features = [] }
 
 [dependencies]
 tauri = { version = "2.13", features = [] }
+rig-core = { path = "../crates/rig-core" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 cpal = "0.18"
 crossbeam-channel = "0.5.17"
-nam-rs = "0.5"
-realfft = "3.5"
 symphonia = { version = "0.6", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "ogg", "vorbis", "wav", "pcm"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls", "http2"] }
 sha2 = "0.11.3"
 flate2 = "1.1.11"
 tar = "0.4.46"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-coreaudio-sys = "0.2.18"
-
-[target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.101", features = [
-    "Win32_Devices_Properties",
-    "Win32_Foundation",
-    "Win32_Media_Audio",
-    "Win32_Media_KernelStreaming",
-    "Win32_Media_Multimedia",
-    "Win32_Security",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_System_Registry",
-    "Win32_System_SystemServices",
-    "Win32_System_Threading",
-    "Win32_System_Variant",
-    "Win32_UI_Shell_PropertiesSystem",
-] }
 
 # ---------------------------------------------------------------------------
 # Build profiles
@@ -59,6 +38,9 @@ incremental = true
 overflow-checks = true
 
 # Keep real-time live-rig DSP (NAM inference + FFT convolution) fast enough for `tauri dev`.
+[profile.dev.package.rig-core]
+opt-level = 3
+
 [profile.dev.package.nam-rs]
 opt-level = 3
 

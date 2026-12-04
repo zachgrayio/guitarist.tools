@@ -10,7 +10,7 @@
 //! `process_block` never allocates, locks or makes system calls. Models and IRs are built
 //! elsewhere and handed in whole; what they replace is handed back to be dropped elsewhere.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::compressor::{Compressor, CompressorSettings};
 use super::convolver::Convolver;
@@ -25,7 +25,7 @@ const fn default_input_gate_db_off() -> f32 {
 
 /// Mirrors `NamConfig` plus the live trim, front-end input noise gate, and volume. Sent from the
 /// UI whenever the rig changes.
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[expect(
     clippy::struct_excessive_bools,
@@ -455,7 +455,7 @@ mod tests {
 
     fn bundled_model_json(name: &str) -> String {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../public/nam/models")
+            .join("../../public/nam/models")
             .join(format!("{name}.nam"));
         std::fs::read_to_string(path).expect("bundled .nam model")
     }
@@ -502,8 +502,7 @@ mod tests {
         let expected = 0.2
             * 0.85
             * 0.9
-            * crate::audio::rig::compressor::Curve::new(&CompressorSettings::LIMITER).makeup_gain()
-                as f32;
+            * crate::rig::compressor::Curve::new(&CompressorSettings::LIMITER).makeup_gain() as f32;
         assert!((peak - expected).abs() < 0.01, "peak {peak} vs {expected}");
     }
 
@@ -568,7 +567,7 @@ mod tests {
     fn board(kinds: &[(&str, &str)]) -> Box<PedalChain> {
         let specs: Vec<_> = kinds
             .iter()
-            .map(|(k, pos)| crate::audio::rig::pedals::PedalSpec {
+            .map(|(k, pos)| crate::rig::pedals::PedalSpec {
                 kind: (*k).into(),
                 position: (*pos).into(),
                 params: std::collections::HashMap::default(),
@@ -731,7 +730,7 @@ mod tests {
     #[test]
     #[ignore = "Requires CHAIN_REF_DIR browser reference captures; run with --ignored"]
     fn rig_parity_with_web_audio() {
-        use crate::audio::rig::pedals::PedalSpec;
+        use crate::rig::pedals::PedalSpec;
         let dir = std::env::var("CHAIN_REF_DIR").expect("CHAIN_REF_DIR");
         let read = |name: &str| -> Vec<f32> {
             std::fs::read(format!("{dir}/{name}.f32"))

@@ -1,9 +1,10 @@
+pub use rig_core::devices;
+pub use rig_core::hal;
+
 pub mod clock;
-pub mod devices;
 pub mod diagnostics;
 pub mod dsp;
 pub mod engine;
-pub mod hal;
 pub mod loopback;
 pub mod pitch;
 pub mod rig;

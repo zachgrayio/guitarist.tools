@@ -1,0 +1,124 @@
+//! Standalone GPU-accelerated NeuralDSP / Quad Cortex-style NAM guitar rig (`egui` + `rig-core`).
+
+mod app;
+mod catalog;
+mod widgets;
+mod worker;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals,
+};
+
+fn load_system_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    let regular_candidates: &[&str] = &[
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+    if let Some(bytes) = regular_candidates.iter().find_map(|p| {
+        Path::new(p)
+            .is_file()
+            .then(|| std::fs::read(p).ok())
+            .flatten()
+    }) {
+        fonts.font_data.insert(
+            "system_sans".to_string(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+            fam.insert(0, "system_sans".to_string());
+        }
+    }
+
+    let mono_candidates: &[&str] = &[
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    ];
+    if let Some(bytes) = mono_candidates.iter().find_map(|p| {
+        Path::new(p)
+            .is_file()
+            .then(|| std::fs::read(p).ok())
+            .flatten()
+    }) {
+        fonts.font_data.insert(
+            "system_mono".to_string(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
+            fam.insert(0, "system_mono".to_string());
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn configure_cortex_theme(ctx: &egui::Context) {
+    load_system_fonts(ctx);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.window_margin = egui::Margin::same(14);
+    ctx.set_style(style);
+
+    let mut visuals = Visuals::dark();
+    visuals.window_fill = widgets::BG_SURFACE;
+    visuals.panel_fill = widgets::BG_CANVAS;
+    visuals.extreme_bg_color = Color32::from_rgb(7, 8, 10);
+    visuals.faint_bg_color = widgets::BG_ELEVATED;
+    visuals.override_text_color = Some(widgets::TEXT_PRIMARY);
+    visuals.widgets.noninteractive.bg_fill = widgets::BG_SURFACE;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, widgets::BORDER_DIM);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(22, 24, 30);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, widgets::BORDER_DIM);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(30, 33, 42);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, widgets::ACCENT_CYAN);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(38, 42, 54);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, widgets::ACCENT_CYAN);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 36);
+    visuals.selection.stroke = Stroke::new(1.0_f32, widgets::ACCENT_CYAN);
+    ctx.set_visuals(visuals);
+}
+
+fn parse_screenshot_arg() -> Option<PathBuf> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--screenshot" {
+            return args.next().map(PathBuf::from);
+        }
+    }
+    None
+}
+
+fn main() -> eframe::Result {
+    let screenshot_path = parse_screenshot_arg();
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Guitarist.tools — NAM Rig")
+            .with_inner_size([1120.0, 520.0])
+            .with_min_inner_size([880.0, 460.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Guitarist.tools — NAM Rig",
+        native_options,
+        Box::new(move |cc| {
+            configure_cortex_theme(&cc.egui_ctx);
+            Ok(Box::new(app::RigApp::new(screenshot_path)))
+        }),
+    )
+}

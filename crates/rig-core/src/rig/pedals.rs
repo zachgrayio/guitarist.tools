@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::compressor::{Compressor, CompressorSettings};
 use super::convolver::{Convolver, IrPartitions, web_audio_normalization_scale};
@@ -17,7 +17,7 @@ use super::modulation::{Chorus, DelayLine, FeedbackDelay, Phaser, Tremolo};
 use super::shaper::{WaveShaper, clipping_curve};
 
 /// An enabled pedal as the UI sends it, in signal-chain order.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PedalSpec {
     #[serde(rename = "type")]

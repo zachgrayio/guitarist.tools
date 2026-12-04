@@ -1,6 +1,7 @@
-//! Time-based pedals, mirroring the browser chain's node graphs: a sine LFO (an `OscillatorNode`
-//! started at phase 0), interpolated delay lines (`DelayNode` with linear interpolation), a 4-stage
-//! all-pass phaser whose stage frequencies are LFO-modulated every sample, and tremolo.
+//! Time-based pedals mirroring the browser chain's node graphs.
+//!
+//! Includes a sine LFO (`OscillatorNode` started at phase 0), linearly interpolated delay lines,
+//! a 4-stage LFO-modulated all-pass phaser, and optical tremolo.
 
 use std::f64::consts::TAU;
 
@@ -20,6 +21,10 @@ impl Lfo {
     }
 
     #[inline]
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "Real-time audio LFO sample tick method, not a fallible Iterator"
+    )]
     pub fn next(&mut self) -> f32 {
         let v = (TAU * self.phase).sin() as f32;
         self.phase = (self.phase + self.step).fract();

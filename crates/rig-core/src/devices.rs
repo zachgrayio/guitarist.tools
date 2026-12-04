@@ -1,4 +1,4 @@
-use cpal::traits::DeviceTrait;
+use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize};
 
 const FRACTAL_KEYWORDS: &[&str] = &["FRACTAL", "AXE-FX", "AM4", "FM3", "FM9"];
@@ -233,6 +233,28 @@ pub fn resolve_stream_spec(
         sample_format: default_fmt,
         effective_buffer_frames,
     })
+}
+
+/// Enumerates available OS audio input and output device names (sorted with guitar interfaces first).
+pub fn list_audio_devices() -> (Vec<String>, Vec<String>) {
+    fn collect<I: Iterator<Item = cpal::Device>, E>(iter: Result<I, E>) -> Vec<String> {
+        let mut names: Vec<String> = iter.map_or_default(|devs| {
+            devs.filter_map(|d| d.description().ok().map(|desc| desc.name().to_string()))
+                .collect()
+        });
+        names.sort_by(|a, b| {
+            let a_iface = is_guitar_interface_or_modeler(a);
+            let b_iface = is_guitar_interface_or_modeler(b);
+            b_iface.cmp(&a_iface).then_with(|| a.cmp(b))
+        });
+        names.dedup();
+        names
+    }
+    let host = cpal::default_host();
+    (
+        collect(host.input_devices()),
+        collect(host.output_devices()),
+    )
 }
 
 #[cfg(test)]

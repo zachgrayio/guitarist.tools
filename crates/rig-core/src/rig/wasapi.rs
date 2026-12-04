@@ -38,7 +38,7 @@ use windows::core::{Interface, PCWSTR};
 use super::chain::{MAX_BLOCK, RigChain};
 use super::engine::{Garbage, LiveRigStartConfig, LiveRigStatus, Meters, OutputState, RigCommand};
 use super::ring::{DriftPolicy, SampleRing};
-use crate::audio::devices::is_guitar_interface_or_modeler;
+use crate::devices::is_guitar_interface_or_modeler;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WasapiFormat {

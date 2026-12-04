@@ -1,6 +1,7 @@
-//! Owns the live rig's input/output streams. Streams live on a dedicated owner thread (cpal
-//! streams are not `Send` on every platform); the audio callbacks talk to the rest of the app only
-//! through atomics and lock-free channels.
+//! Owns the live rig's input/output streams.
+//!
+//! Streams live on a dedicated owner thread (`cpal` streams are not `Send` on every platform);
+//! the audio callbacks talk to the rest of the app only through atomics and lock-free channels.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,9 +26,9 @@ use super::ring::{DriftPolicy, SampleRing};
 #[cfg(target_os = "windows")]
 use super::wasapi::{WasapiStreams, open_wasapi_rig_streams};
 #[cfg(not(target_os = "windows"))]
-use crate::audio::devices::{is_guitar_interface_or_modeler, resolve_stream_spec, select_device};
+use crate::devices::{is_guitar_interface_or_modeler, resolve_stream_spec, select_device};
 #[cfg(not(target_os = "windows"))]
-use crate::audio::hal::{device_nominal_sample_rate, native_driver_name, query_hal_latency};
+use crate::hal::{device_nominal_sample_rate, native_driver_name, query_hal_latency};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -417,6 +418,12 @@ impl LiveRigEngine {
         {
             let _ = tx.try_send(cmd);
         }
+    }
+}
+
+impl Default for LiveRigEngine {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
