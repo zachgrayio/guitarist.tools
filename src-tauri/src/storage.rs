@@ -49,6 +49,10 @@ struct DataDirManifest {
 /// - `tracks/` — SQLite job index + extracted WAV/MP3 stems per song
 /// - `models_cache/` — cached open-source ML stem separation weights
 /// - `tracks-venv/` — local Python virtual environment for Track Extraction
+#[expect(
+    clippy::struct_field_names,
+    reason = "All three fields store distinct directory paths; the `_dir` suffix keeps them unambiguous"
+)]
 pub struct DesktopStorage {
     config_dir: PathBuf,
     default_data_dir: PathBuf,
@@ -78,8 +82,7 @@ impl DesktopStorage {
     pub fn data_dir(&self) -> PathBuf {
         self.active_data_dir
             .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_else(|_| self.default_data_dir.clone())
+            .map_or_else(|_| self.default_data_dir.clone(), |guard| guard.clone())
     }
 
     pub fn tracks_dir(&self) -> PathBuf {
@@ -160,10 +163,10 @@ impl DesktopStorage {
             if clean.is_empty() { None } else { Some(clean) }
         });
 
-        let target = match &trimmed {
-            Some(path_str) => expand_tilde(path_str),
-            None => self.default_data_dir.clone(),
-        };
+        let target = trimmed.as_ref().map_or_else(
+            || self.default_data_dir.clone(),
+            |path_str| expand_tilde(path_str),
+        );
 
         ensure_layout(&target)?;
         let current = self.data_dir();
@@ -231,13 +234,19 @@ fn resolve_document_filename(doc_key: &str) -> Result<&'static str, String> {
         "practice" => Ok("practice.json"),
         "tab-library" => Ok("tab-library.json"),
         "audio-prefs" => Ok("audio-prefs.json"),
-        _ => Err(format!("Unsupported desktop storage document key: '{doc_key}'")),
+        _ => Err(format!(
+            "Unsupported desktop storage document key: '{doc_key}'"
+        )),
     }
 }
 
 fn ensure_layout(data_dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(data_dir)
-        .map_err(|e| format!("Failed to create data directory {}: {e}", data_dir.display()))?;
+    fs::create_dir_all(data_dir).map_err(|e| {
+        format!(
+            "Failed to create data directory {}: {e}",
+            data_dir.display()
+        )
+    })?;
     fs::create_dir_all(data_dir.join("tracks"))
         .map_err(|e| format!("Failed to create tracks directory: {e}"))?;
     fs::create_dir_all(data_dir.join("models_cache"))
@@ -268,8 +277,7 @@ fn atomic_write_string(path: &Path, content: &str) -> Result<(), String> {
     let tmp_path = path.with_extension("json.tmp");
     fs::write(&tmp_path, content)
         .map_err(|e| format!("Failed to write temporary file {}: {e}", tmp_path.display()))?;
-    fs::rename(&tmp_path, path)
-        .map_err(|e| format!("Failed to replace {}: {e}", path.display()))
+    fs::rename(&tmp_path, path).map_err(|e| format!("Failed to replace {}: {e}", path.display()))
 }
 
 fn read_storage_config(config_dir: &Path) -> StorageConfig {
@@ -287,10 +295,10 @@ fn write_storage_config(config_dir: &Path, config: &StorageConfig) -> Result<(),
 }
 
 fn expand_tilde(input: &str) -> PathBuf {
-    if let Some(rest) = input.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            return PathBuf::from(home).join(rest);
-        }
+    if let Some(rest) = input.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
     }
     PathBuf::from(input)
 }
@@ -300,8 +308,7 @@ fn migrate_portable_data(from_dir: &Path, to_dir: &Path) -> Result<(), String> {
         let src = from_dir.join(filename);
         let dst = to_dir.join(filename);
         if src.is_file() && !dst.exists() {
-            fs::copy(&src, &dst)
-                .map_err(|e| format!("Failed to migrate {filename}: {e}"))?;
+            fs::copy(&src, &dst).map_err(|e| format!("Failed to migrate {filename}: {e}"))?;
         }
     }
 
@@ -317,8 +324,8 @@ fn copy_dir_missing(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst)
         .map_err(|e| format!("Failed to create destination {}: {e}", dst.display()))?;
 
-    let entries = fs::read_dir(src)
-        .map_err(|e| format!("Failed to scan {}: {e}", src.display()))?;
+    let entries =
+        fs::read_dir(src).map_err(|e| format!("Failed to scan {}: {e}", src.display()))?;
 
     for entry in entries.flatten() {
         let src_path = entry.path();
@@ -334,7 +341,7 @@ fn copy_dir_missing(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn file_len_or_zero(path: &Path) -> u64 {
-    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+    fs::metadata(path).map_or(0, |m| m.len())
 }
 
 fn dir_size_bytes(dir: &Path) -> u64 {
@@ -348,7 +355,7 @@ fn dir_size_bytes(dir: &Path) -> u64 {
             if path.is_dir() {
                 dir_size_bytes(&path)
             } else {
-                entry.metadata().map(|m| m.len()).unwrap_or(0)
+                entry.metadata().map_or(0, |m| m.len())
             }
         })
         .sum()
@@ -399,7 +406,13 @@ mod tests {
             .write_document("tab-library", r#"{"version":1,"folders":[],"tabs":[]}"#)
             .expect("writes tab-library.json");
 
-        assert!(storage.read_document("practice").unwrap().unwrap().contains("\"version\": 2"));
+        assert!(
+            storage
+                .read_document("practice")
+                .unwrap()
+                .unwrap()
+                .contains("\"version\": 2")
+        );
         assert!(storage.write_document("../escape", "{}").is_err());
 
         let migrated_info = storage

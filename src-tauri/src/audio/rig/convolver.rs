@@ -16,7 +16,7 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
 const GAIN_CALIBRATION: f64 = 0.00125;
 const GAIN_CALIBRATION_SAMPLE_RATE: f64 = 44_100.0;
-const MIN_POWER: f64 = 0.000125;
+const MIN_POWER: f64 = 0.000_125;
 
 /// Partition size. Also the direct-form head length.
 pub const BLOCK: usize = 128;
@@ -30,7 +30,11 @@ pub fn web_audio_normalization_scale(channels: &[&[f32]], sample_rate: f64) -> f
     if total == 0 {
         return 0.0;
     }
-    let power_sum: f64 = channels.iter().flat_map(|c| c.iter()).map(|&s| (s as f64) * (s as f64)).sum();
+    let power_sum: f64 = channels
+        .iter()
+        .flat_map(|c| c.iter())
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum();
     let mut power = (power_sum / total as f64).sqrt();
     if !power.is_finite() || power < MIN_POWER {
         power = MIN_POWER;
@@ -66,7 +70,9 @@ impl IrPartitions {
                     *dst = s * scale;
                 }
                 let mut spec = fft.make_output_vec();
-                fft.process(&mut time, &mut spec).expect("fft sizes are fixed");
+                if fft.process(&mut time, &mut spec).is_err() {
+                    spec.fill(Complex32::default());
+                }
                 spec
             })
             .collect();
@@ -102,7 +108,9 @@ impl Convolver {
             return None;
         }
         let scale = web_audio_normalization_scale(&[ir], sample_rate);
-        Some(Self::from_partitions(Arc::new(IrPartitions::new(ir, scale))))
+        Some(Self::from_partitions(Arc::new(IrPartitions::new(
+            ir, scale,
+        ))))
     }
 
     /// Allocates: call off the audio thread.
@@ -134,7 +142,10 @@ impl Convolver {
         self.history[self.hist_pos] = x;
         self.history[self.hist_pos + BLOCK] = x;
         self.hist_pos = (self.hist_pos + 1) % BLOCK;
-        let head = dot(&self.history[self.hist_pos..self.hist_pos + BLOCK], &self.ir.head_rev);
+        let head = dot(
+            &self.history[self.hist_pos..self.hist_pos + BLOCK],
+            &self.ir.head_rev,
+        );
 
         let y = head + self.tail_out[self.fill];
         self.frame[BLOCK + self.fill] = x;
@@ -162,11 +173,15 @@ impl Convolver {
         self.fdl_pos = (self.fdl_pos + parts - 1) % parts;
         self.time.copy_from_slice(&self.frame);
         let spec = &mut self.fdl[self.fdl_pos];
-        let _ = self.fft.process_with_scratch(&mut self.time, spec, &mut self.fft_scratch);
+        let _ = self
+            .fft
+            .process_with_scratch(&mut self.time, spec, &mut self.fft_scratch);
         // Slide the frame: the current block becomes the previous one.
         self.frame.copy_within(BLOCK.., 0);
 
-        self.acc.iter_mut().for_each(|c| *c = Complex32::new(0.0, 0.0));
+        self.acc
+            .iter_mut()
+            .for_each(|c| *c = Complex32::new(0.0, 0.0));
         for p in 0..parts {
             let x = &self.fdl[(self.fdl_pos + p) % parts];
             let h = &self.ir.tail[p];
@@ -177,7 +192,9 @@ impl Convolver {
         // The real inverse needs purely real DC and Nyquist bins.
         self.acc[0].im = 0.0;
         self.acc[BINS - 1].im = 0.0;
-        let _ = self.ifft.process_with_scratch(&mut self.acc, &mut self.time, &mut self.ifft_scratch);
+        let _ =
+            self.ifft
+                .process_with_scratch(&mut self.acc, &mut self.time, &mut self.ifft_scratch);
         let norm = 1.0 / FFT_LEN as f32;
         for (dst, &s) in self.tail_out.iter_mut().zip(&self.time[BLOCK..]) {
             *dst = s * norm;
@@ -189,7 +206,7 @@ impl Convolver {
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     // Independent accumulators let LLVM vectorise without reassociation flags.
     let mut acc = [0.0f32; 8];
-    for (ca, cb) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0.iter()) {
         for k in 0..8 {
             acc[k] += ca[k] * cb[k];
         }
@@ -206,9 +223,9 @@ mod tests {
         for n in 0..input.len() {
             let mut acc = 0.0f64;
             for k in 0..ir.len().min(n + 1) {
-                acc += input[n - k] as f64 * ir[k] as f64;
+                acc += f64::from(input[n - k]) * f64::from(ir[k]);
             }
-            out[n] = (acc * scale as f64) as f32;
+            out[n] = (acc * f64::from(scale)) as f32;
         }
         out
     }
@@ -230,7 +247,7 @@ mod tests {
         let s = web_audio_normalization_scale(&[&[1.0]], 48_000.0);
         assert!((s - 0.00125 * 44_100.0 / 48_000.0).abs() < 1e-9);
         let silent = web_audio_normalization_scale(&[&[0.0; 16]], 44_100.0);
-        assert!((silent - (1.0 / 0.000125 * 0.00125) as f32).abs() < 1e-3);
+        assert!((silent - (1.0 / 0.000_125 * 0.00125) as f32).abs() < 1e-3);
         // Stereo IRs pool both channels' power.
         let l = [1.0f32, 0.0];
         let r = [0.0f32, 1.0];
@@ -264,7 +281,10 @@ mod tests {
         let expected = naive(&input, &ir, scale);
         let peak = expected.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         for (i, (a, b)) in out.iter().zip(&expected).enumerate() {
-            assert!((a - b).abs() < 1e-4 * peak.max(1.0), "sample {i}: {a} vs {b}");
+            assert!(
+                (a - b).abs() < 1e-4 * peak.max(1.0),
+                "sample {i}: {a} vs {b}"
+            );
         }
     }
 
@@ -289,7 +309,7 @@ mod tests {
 
     /// `cargo test --release -- --ignored convolver_budget --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "Manual performance benchmark; run with --ignored"]
     fn convolver_budget() {
         let ir = noise(48_000 * 3, 1); // a 3 s reverb
         let mut conv = Convolver::new(&ir, 48_000.0).unwrap();
@@ -299,6 +319,9 @@ mod tests {
             conv.process_block(chunk);
         }
         let secs = start.elapsed().as_secs_f64();
-        println!("3 s IR: 10 s of audio in {secs:.3} s ({:.1}% of one core)", secs * 10.0);
+        println!(
+            "3 s IR: 10 s of audio in {secs:.3} s ({:.1}% of one core)",
+            secs * 10.0
+        );
     }
 }

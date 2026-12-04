@@ -30,12 +30,11 @@ use tracks::{TracksEngineManager, TracksEngineStatus};
 /// Non-blocking native audio device enumeration (off main UI thread to prevent tab-switch freezes).
 #[tauri::command]
 async fn list_audio_devices(
-    engine: State<'_, Arc<CoreAudioEngine>>,
+    _engine: State<'_, Arc<CoreAudioEngine>>,
 ) -> Result<AudioDeviceList, String> {
-    let engine = Arc::clone(engine.inner());
-    tauri::async_runtime::spawn_blocking(move || engine.list_devices())
+    tauri::async_runtime::spawn_blocking(CoreAudioEngine::list_devices)
         .await
-        .map_err(|e| format!("Audio device scan failed: {e}"))?
+        .map_err(|e| format!("Audio device scan failed: {e}"))
 }
 
 /// Non-blocking native dual-stream audio startup (runs on background worker pool).
@@ -210,11 +209,9 @@ async fn save_exported_pdf(
         .path()
         .download_dir()
         .unwrap_or_else(|_| storage.data_dir().join("exports"));
-    tauri::async_runtime::spawn_blocking(move || {
-        save_pdf_to_dir(&base_dir, &filename, &bytes)
-    })
-    .await
-    .map_err(|e| format!("Failed to export PDF: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || save_pdf_to_dir(&base_dir, &filename, &bytes))
+        .await
+        .map_err(|e| format!("Failed to export PDF: {e}"))?
 }
 
 fn save_pdf_to_dir(dir: &std::path::Path, raw_name: &str, bytes: &[u8]) -> Result<String, String> {
@@ -402,10 +399,7 @@ fn set_play_along_audio_channel_mode(
 }
 
 #[tauri::command]
-fn set_play_along_audio_streaming(
-    capture: State<'_, Arc<PlayAlongAudioCapture>>,
-    enabled: bool,
-) {
+fn set_play_along_audio_streaming(capture: State<'_, Arc<PlayAlongAudioCapture>>, enabled: bool) {
     capture.set_streaming(enabled);
 }
 
@@ -453,9 +447,7 @@ async fn setup_tracks_engine(
 }
 
 #[tauri::command]
-async fn stop_tracks_engine(
-    tracks_mgr: State<'_, Arc<TracksEngineManager>>,
-) -> Result<(), String> {
+async fn stop_tracks_engine(tracks_mgr: State<'_, Arc<TracksEngineManager>>) -> Result<(), String> {
     let tracks_mgr = Arc::clone(tracks_mgr.inner());
     tauri::async_runtime::spawn_blocking(move || tracks_mgr.stop())
         .await
@@ -535,12 +527,15 @@ fn configure_webkit_rendering() {
         // WebKitGTK before 2.54 can spin the web process indefinitely with its
         // DMA-BUF renderer on some Mesa/GBM stacks (seen with the Ubuntu 22.04
         // AppImage on NixOS). The GLX fallback still uses the GPU.
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        // SAFETY: Called once at the very start of `run()` before any background threads are spawned.
+        unsafe {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
     }
 }
 
 #[cfg(not(all(target_os = "linux", webkit_needs_dmabuf_workaround)))]
-fn configure_webkit_rendering() {}
+const fn configure_webkit_rendering() {}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -554,7 +549,7 @@ pub fn run() {
     let play_along_capture = Arc::new(PlayAlongAudioCapture::new());
     let play_along_capture_for_exit = Arc::clone(&play_along_capture);
 
-    let app = tauri::Builder::default()
+    let app = match tauri::Builder::default()
         .setup(move |app| {
             let config_dir = app
                 .path()
@@ -626,7 +621,13 @@ pub fn run() {
             delete_local_model,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Guitarist Tools desktop application");
+    {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("error while building Guitarist Tools desktop application: {err}");
+            return;
+        }
+    };
 
     app.run(move |_app_handle, event| {
         if matches!(event, RunEvent::Exit) {

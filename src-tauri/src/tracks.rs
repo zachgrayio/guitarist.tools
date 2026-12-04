@@ -19,6 +19,10 @@ const STARTUP_POLL_MS: u64 = 150;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "IPC status DTO mirrors independent frontend capability flags"
+)]
 pub struct TracksEngineStatus {
     pub running: bool,
     pub api_url: Option<String>,
@@ -36,6 +40,10 @@ pub struct TracksEngineStatus {
     pub error: Option<String>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Tracks independent sidecar capability probes"
+)]
 struct RunningProcess {
     child: Child,
     port: u16,
@@ -75,7 +83,10 @@ impl TracksEngineManager {
         let models_dir = storage.models_cache_dir();
 
         {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             prune_exited_process(&mut guard);
 
             if let Some(proc) = &guard.process {
@@ -108,10 +119,12 @@ impl TracksEngineManager {
             .or_else(|| find_stt_ready_python(storage, engine_dir.as_deref()));
         let caps = detected_stt
             .as_deref()
-            .map(probe_python_capabilities)
-            .unwrap_or_default();
+            .map_or_default(probe_python_capabilities);
 
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         TracksEngineStatus {
             running: false,
             api_url: None,
@@ -135,7 +148,10 @@ impl TracksEngineManager {
         app: &AppHandle,
         storage: &DesktopStorage,
     ) -> Result<TracksEngineStatus, String> {
-        let _startup_guard = self.startup_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _startup_guard = self
+            .startup_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let engine_dir = resolve_engine_dir(app).ok_or_else(|| {
             "Bundled Track Extraction engine directory was not found.".to_string()
         })?;
@@ -143,13 +159,16 @@ impl TracksEngineManager {
         let models_dir = storage.models_cache_dir();
 
         {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             prune_exited_process(&mut guard);
-            if let Some(proc) = &guard.process {
-                if proc.storage_dir == storage_dir {
-                    drop(guard);
-                    return Ok(self.status(app, storage));
-                }
+            if let Some(proc) = &guard.process
+                && proc.storage_dir == storage_dir
+            {
+                drop(guard);
+                return Ok(self.status(app, storage));
             }
         }
 
@@ -189,7 +208,10 @@ impl TracksEngineManager {
         }
 
         {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.last_error = None;
             guard.process = Some(RunningProcess {
                 child,
@@ -216,7 +238,10 @@ impl TracksEngineManager {
             .ok_or_else(|| "Track Extraction engine files were not found.".to_string())?;
 
         {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.is_setting_up {
                 return Err("Extraction engine setup is already in progress.".to_string());
             }
@@ -228,7 +253,10 @@ impl TracksEngineManager {
         let result = run_venv_setup(app, storage, &engine_dir);
 
         {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.is_setting_up = false;
             if let Err(err) = &result {
                 guard.last_error = Some(err.clone());
@@ -240,7 +268,10 @@ impl TracksEngineManager {
     }
 
     pub fn stop(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(mut proc) = guard.process.take() {
             let _ = proc.child.kill();
             let _ = proc.child.wait();
@@ -316,17 +347,17 @@ fn use_prebuilt_runtime_pack() -> bool {
     )
 }
 
-fn use_prebuilt_runtime_pack_for(linux: bool, gpu_requested: bool) -> bool {
+const fn use_prebuilt_runtime_pack_for(linux: bool, gpu_requested: bool) -> bool {
     !linux || !gpu_requested
 }
 
 fn candidate_pythons(storage: &DesktopStorage, engine_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
-    if let Ok(explicit) = std::env::var("GUITARIST_TOOLS_TRACKS_PYTHON") {
-        if !explicit.trim().is_empty() {
-            candidates.push(PathBuf::from(explicit));
-        }
+    if let Ok(explicit) = std::env::var("GUITARIST_TOOLS_TRACKS_PYTHON")
+        && !explicit.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(explicit));
     }
 
     // 1. Pre-built SHA-256 verified CI Runtime Pack (highest priority). The
@@ -478,7 +509,7 @@ fn probe_python_expr(python: &Path, expr: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     apply_no_window(&mut cmd);
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    cmd.status().is_ok_and(|s| s.success())
 }
 
 #[derive(Default, Clone, Copy)]
@@ -556,7 +587,7 @@ fn has_ffmpeg_in_path(path_env: &str) -> bool {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         apply_no_window(&mut cmd);
-        cmd.status().map(|s| s.success()).unwrap_or(false)
+        cmd.status().is_ok_and(|s| s.success())
     };
     check("ffmpeg") && check("ffprobe")
 }
@@ -617,7 +648,7 @@ fn augmented_path_env() -> String {
     }
 }
 
-fn python_install_hint() -> &'static str {
+const fn python_install_hint() -> &'static str {
     #[cfg(target_os = "windows")]
     {
         "Python 3.11–3.13 was not found. Install Python 3.12 via `winget install Python.Python.3.12` (or from python.org) and try again."
@@ -657,8 +688,7 @@ fn spawn_uvicorn(
         .write(true)
         .truncate(true)
         .open(log_path)
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
+        .map_or_else(|_| Stdio::null(), Stdio::from);
 
     let mut cmd = python_env::python_command(python_path);
     cmd.args([
@@ -702,9 +732,7 @@ fn wait_for_port_ready(child: &mut Child, port: u16, log_path: &Path) -> Result<
     let deadline = Instant::now() + Duration::from_secs(STARTUP_TIMEOUT_SECS);
     while Instant::now() < deadline {
         if let Ok(Some(exit)) = child.try_wait() {
-            let detail = read_last_log_line(log_path)
-                .map(|line| format!(" — {line}"))
-                .unwrap_or_default();
+            let detail = read_last_log_line(log_path).map_or_default(|line| format!(" — {line}"));
             return Err(format!(
                 "Local Python engine exited during startup (status: {exit}){detail}"
             ));
@@ -719,9 +747,7 @@ fn wait_for_port_ready(child: &mut Child, port: u16, log_path: &Path) -> Result<
         }
         std::thread::sleep(Duration::from_millis(STARTUP_POLL_MS));
     }
-    let detail = read_last_log_line(log_path)
-        .map(|line| format!(" ({line})"))
-        .unwrap_or_default();
+    let detail = read_last_log_line(log_path).map_or_default(|line| format!(" ({line})"));
     Err(format!(
         "Local Python engine timed out waiting to listen on localhost{detail}."
     ))
@@ -748,16 +774,16 @@ fn should_force_linux_cpu_torch() -> bool {
     )
 }
 
-fn should_force_linux_cpu_torch_for(linux: bool, gpu_requested: bool) -> bool {
+const fn should_force_linux_cpu_torch_for(linux: bool, gpu_requested: bool) -> bool {
     linux && !gpu_requested
 }
 
-fn build_uv_tracks_install_args<'a>(
-    target: &'a str,
+fn build_uv_tracks_install_args(
+    target: &str,
     use_requirements_file: bool,
     force_cpu_torch: bool,
     is_macos_x86_64: bool,
-) -> Vec<&'a str> {
+) -> Vec<&str> {
     let mut args = Vec::new();
     if force_cpu_torch {
         args.push("--torch-backend=cpu");
@@ -775,10 +801,7 @@ fn build_uv_tracks_install_args<'a>(
 fn verify_torch_import(python: &Path, cwd: &Path) -> Result<(), String> {
     run_checked_step(
         python,
-        &[
-            "-c",
-            "import torch; assert torch.zeros(1).item() == 0.0",
-        ],
+        &["-c", "import torch; assert torch.zeros(1).item() == 0.0"],
         cwd,
         "PyTorch failed runtime self-check after installation",
     )
@@ -825,20 +848,12 @@ fn ensure_venv_created(app: &AppHandle, storage: &DesktopStorage) -> Result<Path
                 ),
             );
             let parent_dir = venv_dir.parent().unwrap_or(venv_dir.as_path());
-            if let Err(err) = run_checked_step(
+            run_checked_step(
                 &base_python,
                 &["-m", "venv", &venv_dir.to_string_lossy()],
                 parent_dir,
                 "Creating virtual environment failed",
-            ) {
-                #[cfg(all(unix, not(target_os = "macos")))]
-                if err.contains("ensurepip") || err.contains("venv") {
-                    return Err(format!(
-                        "{err}. On Debian/Ubuntu, install `python3-venv` (e.g. `sudo apt install python3-venv`) and try again."
-                    ));
-                }
-                return Err(err);
-            }
+            )?;
         }
     }
 
@@ -855,12 +870,7 @@ fn run_venv_setup(
     // default; an explicit non-CPU UV_TORCH_BACKEND switches to GPU-aware uv
     // provisioning instead.
     let use_runtime_pack = use_prebuilt_runtime_pack();
-    if !use_runtime_pack {
-        let _ = app.emit(
-            "tracks:setup-log",
-            "UV_TORCH_BACKEND requests a GPU backend; provisioning GPU-aware PyTorch wheels with uv...",
-        );
-    } else {
+    if use_runtime_pack {
         match runtime_pack::install_verified_runtime_pack(app, storage) {
             Ok(pack_python) if is_python_with_tracks_deps(&pack_python) => {
                 let _ = app.emit(
@@ -884,6 +894,11 @@ fn run_venv_setup(
                 );
             }
         }
+    } else {
+        let _ = app.emit(
+            "tracks:setup-log",
+            "UV_TORCH_BACKEND requests a GPU backend; provisioning GPU-aware PyTorch wheels with uv...",
+        );
     }
 
     let venv_dir = storage.tracks_venv_dir();
@@ -903,7 +918,8 @@ fn run_venv_setup(
     if let Some(uv) = uv_bin {
         if req_file.is_file() {
             let req_str = req_file.to_string_lossy().to_string();
-            let args = build_uv_tracks_install_args(&req_str, true, force_cpu_torch, is_macos_x86_64);
+            let args =
+                build_uv_tracks_install_args(&req_str, true, force_cpu_torch, is_macos_x86_64);
             uv_bootstrap::uv_pip_install(
                 &uv,
                 &venv_python,
@@ -966,7 +982,10 @@ fn run_venv_setup(
     }
 
     verify_torch_import(&venv_python, &venv_dir)?;
-    let _ = app.emit("tracks:setup-log", "Extraction engine ready — starting service...");
+    let _ = app.emit(
+        "tracks:setup-log",
+        "Extraction engine ready — starting service...",
+    );
     Ok(())
 }
 
@@ -982,9 +1001,7 @@ fn run_checked_step(
         .env("PATH", augmented_path_env());
     apply_no_window(&mut cmd);
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("{error_prefix}: {e}"))?;
+    let output = cmd.output().map_err(|e| format!("{error_prefix}: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1018,7 +1035,10 @@ mod tests {
     fn deduplicates_augmented_path_entries() {
         let out = append_path_entries(
             "/usr/bin:/opt/homebrew/bin",
-            &["/opt/homebrew/bin".to_string(), "/usr/local/bin".to_string()],
+            &[
+                "/opt/homebrew/bin".to_string(),
+                "/usr/local/bin".to_string(),
+            ],
             ':',
         );
         assert_eq!(out, "/usr/bin:/opt/homebrew/bin:/usr/local/bin");
@@ -1029,9 +1049,8 @@ mod tests {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let reqs = std::fs::read_to_string(manifest_dir.join("tracks-engine/requirements.txt"))
             .expect("reads tracks-engine/requirements.txt");
-        let pyproject =
-            std::fs::read_to_string(manifest_dir.join("tracks-engine/pyproject.toml"))
-                .expect("reads tracks-engine/pyproject.toml");
+        let pyproject = std::fs::read_to_string(manifest_dir.join("tracks-engine/pyproject.toml"))
+            .expect("reads tracks-engine/pyproject.toml");
 
         assert!(
             reqs.contains("python-multipart>=0.0.12") && !reqs.contains("python-multipart>=0.12."),
@@ -1048,16 +1067,23 @@ mod tests {
                 "{label} must pin audio-separator[cpu]==0.24.1 on macOS Intel x86_64 (torch<=2.2.2)"
             );
             assert!(
-                content.contains("torch==2.2.2; sys_platform == \"darwin\" and platform_machine == \"x86_64\""),
+                content.contains(
+                    "torch==2.2.2; sys_platform == \"darwin\" and platform_machine == \"x86_64\""
+                ),
                 "{label} must pin torch==2.2.2 on macOS Intel x86_64"
             );
             assert!(
-                content.contains("demucs==4.0.1; sys_platform == \"darwin\" and platform_machine == \"x86_64\""),
+                content.contains(
+                    "demucs==4.0.1; sys_platform == \"darwin\" and platform_machine == \"x86_64\""
+                ),
                 "{label} must pin demucs==4.0.1 on macOS Intel x86_64 (avoids sphn>=0.1.12 without x86_64 wheels)"
             );
             assert!(
-                content.contains("numba<0.63; sys_platform == \"darwin\" and platform_machine == \"x86_64\"")
-                    && content.contains("llvmlite<0.46; sys_platform == \"darwin\" and platform_machine == \"x86_64\""),
+                content.contains(
+                    "numba<0.63; sys_platform == \"darwin\" and platform_machine == \"x86_64\""
+                ) && content.contains(
+                    "llvmlite<0.46; sys_platform == \"darwin\" and platform_machine == \"x86_64\""
+                ),
                 "{label} must pin numba<0.63 and llvmlite<0.46 on macOS Intel x86_64 (last prebuilt x86_64 wheels)"
             );
         }
@@ -1082,7 +1108,10 @@ mod tests {
     #[test]
     fn builds_cpu_torch_uv_args_for_non_nvidia_linux_and_numpy_pin_for_intel_mac() {
         let linux_cpu = build_uv_tracks_install_args("requirements.txt", true, true, false);
-        assert_eq!(linux_cpu, vec!["--torch-backend=cpu", "-r", "requirements.txt"]);
+        assert_eq!(
+            linux_cpu,
+            vec!["--torch-backend=cpu", "-r", "requirements.txt"]
+        );
 
         let intel_mac = build_uv_tracks_install_args(".", false, false, true);
         assert_eq!(intel_mac, vec!["numpy>=1.26.0,<2", "."]);

@@ -45,11 +45,7 @@ impl ChannelSelect {
 
 #[inline]
 fn pick_stronger(a: f32, b: f32) -> f32 {
-    if a.abs() >= b.abs() {
-        a
-    } else {
-        b
-    }
+    if a.abs() >= b.abs() { a } else { b }
 }
 
 /// Asymmetric peak-tracking envelope state for one onset detection band.
@@ -62,7 +58,7 @@ struct BandEnvelope {
 }
 
 impl BandEnvelope {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             fast: 0.0,
             slow: 0.0,
@@ -123,7 +119,7 @@ impl BandEnvelope {
     }
 
     #[inline]
-    fn disarm(&mut self) {
+    const fn disarm(&mut self) {
         self.peak_since_attack = self.fast;
         self.valley_since_peak = self.fast;
         self.armed = false;
@@ -147,7 +143,7 @@ pub struct OnsetDetector {
 }
 
 impl OnsetDetector {
-    pub fn new(sample_rate: f64) -> Self {
+    pub const fn new(sample_rate: f64) -> Self {
         Self {
             sample_rate: sample_rate.max(8000.0),
             hp1_prev_x: 0.0,
@@ -175,7 +171,7 @@ impl OnsetDetector {
         let fb_slow_rel = (-1.0 / (sr * 0.004)).exp() as f32;
 
         let debounce_samples = (min_debounce_sec * sr).round() as i64;
-        let idx = self.sample_counter as i64;
+        let idx = self.sample_counter.cast_signed();
         self.sample_counter += 1;
         let is_debounced = idx - self.last_attack_sample >= debounce_samples;
 
@@ -226,7 +222,7 @@ impl OnsetDetector {
 
     /// Returns `(fast_env, slow_env, armed)` snapshot for offline onset diagnostics.
     #[inline]
-    pub fn telemetry(&self) -> (f32, f32, bool) {
+    pub const fn telemetry(&self) -> (f32, f32, bool) {
         (
             self.fb_band.fast.max(self.hf_band.fast),
             self.fb_band.slow.max(self.hf_band.slow),
@@ -247,7 +243,7 @@ pub struct ClickVoice {
 }
 
 impl ClickVoice {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             remaining_samples: 0,
             total_samples: 1,
@@ -337,19 +333,19 @@ impl ClickVoice {
 
 /// Returns the click tier (`Some(2)` downbeat, `Some(1)` beat, `Some(0)` subdivision) for a 16th-note slot.
 /// `subdivision_code`: 0 = half (1/2), 1 = quarter (1/4), 2 = eighth (1/8), 3 = sixteenth (1/16).
-pub fn click_tier_for_slot(slot_in_bar: u32, subdivision_code: u8) -> Option<u8> {
+pub const fn click_tier_for_slot(slot_in_bar: u32, subdivision_code: u8) -> Option<u8> {
     let step: u32 = match subdivision_code {
         0 => 8,
         2 => 2,
         3 => 1,
         _ => 4,
     };
-    if slot_in_bar % step != 0 {
+    if !slot_in_bar.is_multiple_of(step) {
         return None;
     }
     if slot_in_bar == 0 {
         Some(2)
-    } else if slot_in_bar % 4 == 0 {
+    } else if slot_in_bar.is_multiple_of(4) {
         Some(1)
     } else {
         Some(0)
@@ -373,10 +369,10 @@ pub fn summarize_latency_ms(readings: &[f64]) -> (f64, f64) {
         return (0.0, 0.0);
     }
     let mut sorted = readings.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
+    sorted.sort_by(f64::total_cmp);
     let mid = sorted.len() / 2;
-    let median = if sorted.len() % 2 == 0 {
-        (sorted[mid - 1] + sorted[mid]) * 0.5
+    let median = if sorted.len().is_multiple_of(2) {
+        f64::midpoint(sorted[mid - 1], sorted[mid])
     } else {
         sorted[mid]
     };
@@ -391,7 +387,10 @@ pub fn summarize_latency_ms(readings: &[f64]) -> (f64, f64) {
         .sum::<f64>()
         / readings.len() as f64;
 
-    ((median * 100.0).round() / 100.0, (variance.sqrt() * 100.0).round() / 100.0)
+    (
+        (median * 100.0).round() / 100.0,
+        (variance.sqrt() * 100.0).round() / 100.0,
+    )
 }
 
 #[cfg(test)]
@@ -423,7 +422,7 @@ mod tests {
         let mut detected_times = Vec::new();
 
         for i in 0..24_000 {
-            let t = i as f64 / sr;
+            let t = f64::from(i) / sr;
             let mut sample = 0.0_f32;
             for (&st, &gain) in strike_times.iter().zip(strike_gains.iter()) {
                 if t >= st {
@@ -439,7 +438,11 @@ mod tests {
             }
         }
 
-        assert_eq!(detected_times.len(), 3, "Expected all 3 gallop strikes, got {:?}", detected_times);
+        assert_eq!(
+            detected_times.len(),
+            3,
+            "Expected all 3 gallop strikes, got {detected_times:?}"
+        );
         for (got, expected) in detected_times.iter().zip(strike_times.iter()) {
             let err_ms = ((got - expected) * 1000.0).abs();
             assert!(err_ms < 2.5, "Onset error too high: {err_ms:.2}ms");
@@ -457,7 +460,7 @@ mod tests {
         let mut detected_times = Vec::new();
 
         for i in 0..48_000 {
-            let t = i as f64 / sr;
+            let t = f64::from(i) / sr;
             let mut sample = 0.0_f32;
             for (idx, (&st, &gain)) in strike_times.iter().zip(strike_gains.iter()).enumerate() {
                 if t >= st {
@@ -477,8 +480,7 @@ mod tests {
         assert_eq!(
             detected_times.len(),
             3,
-            "Expected exactly 3 attacks with zero sustain double-triggers, got {:?}",
-            detected_times
+            "Expected exactly 3 attacks with zero sustain double-triggers, got {detected_times:?}"
         );
         for (got, expected) in detected_times.iter().zip(strike_times.iter()) {
             let err_ms = ((got - expected) * 1000.0).abs();
@@ -495,7 +497,7 @@ mod tests {
         // 2 seconds of ringing Drop-D power chord (73.42 Hz + 110 Hz + 146.83 Hz) with 36.6 Hz beating
         // plus high-frequency string harmonic sustain starting 5ms after the fundamental.
         for i in 0..96_000 {
-            let t = i as f64 / sr;
+            let t = f64::from(i) / sr;
             let sample = if t >= 0.1 {
                 let dt = (t - 0.1) as f32;
                 let decay = (-dt / 0.8).exp();
@@ -521,8 +523,7 @@ mod tests {
         assert_eq!(
             detected.len(),
             1,
-            "Expected exactly 1 attack on a sustained ringing power chord, got {:?}",
-            detected
+            "Expected exactly 1 attack on a sustained ringing power chord, got {detected:?}"
         );
     }
 

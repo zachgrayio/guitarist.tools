@@ -3,29 +3,106 @@ name = "guitarist-tools-desktop"
 version = "2.10.2"
 license = "MIT"
 description = "Cross-platform low-latency Rust audio desktop companion for guitarist.tools (CoreAudio / WASAPI / ALSA)"
-edition = "2021"
+edition = "2024"
+rust-version = "1.100.1"
 
 [lib]
 name = "guitarist_tools_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.8", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-cpal = "0.16"
-crossbeam-channel = "0.5"
+tauri = { version = "2.13", features = [] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+cpal = "0.18"
+crossbeam-channel = "0.5.17"
 nam-rs = "0.5"
-realfft = "3"
-symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "ogg", "vorbis", "wav", "pcm"] }
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "http2"] }
-sha2 = "0.11"
-flate2 = "1"
-tar = "0.4"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+realfft = "3.5"
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "ogg", "vorbis", "wav", "pcm"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls", "http2"] }
+sha2 = "0.11.3"
+flate2 = "1.1.11"
+tar = "0.4.46"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-coreaudio-sys = "0.2"
+coreaudio-sys = "0.2.18"
+
+# ---------------------------------------------------------------------------
+# Build profiles
+# ---------------------------------------------------------------------------
+
+[profile.dev]
+# Fast incremental builds with file:line backtraces and overflow checks enabled.
+debug = "line-tables-only"
+incremental = true
+overflow-checks = true
+
+# Keep real-time live-rig DSP (NAM inference + FFT convolution) fast enough for `tauri dev`.
+[profile.dev.package.nam-rs]
+opt-level = 3
+
+[profile.dev.package.realfft]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3
+
+[profile.release]
+# Maximum DSP throughput with thin LTO for fast, reproducible cross-platform CI builds.
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = false
+
+# ---------------------------------------------------------------------------
+# Lints: defensive programming + Google Rust style guide
+# ---------------------------------------------------------------------------
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+# Broad style & correctness baseline (Google Rust style).
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+
+# Defensive programming: forbid silent panics, unchecked slicing, and undocumented unsafe.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+exit = "warn"
+get_unwrap = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+string_slice = "warn"
+try_err = "warn"
+verbose_file_reads = "warn"
+lossy_float_literal = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+undocumented_unsafe_blocks = "warn"
+
+# Pragmatic allowances for Tauri IPC & real-time float DSP kernels.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+needless_pass_by_value = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+significant_drop_tightening = "allow"
+suboptimal_flops = "allow"

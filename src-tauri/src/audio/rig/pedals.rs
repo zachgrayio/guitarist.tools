@@ -11,10 +11,10 @@ use std::sync::Arc;
 use serde::Deserialize;
 
 use super::compressor::{Compressor, CompressorSettings};
-use super::convolver::{web_audio_normalization_scale, Convolver, IrPartitions};
+use super::convolver::{Convolver, IrPartitions, web_audio_normalization_scale};
 use super::filters::{Biquad, BiquadKind};
 use super::modulation::{Chorus, DelayLine, FeedbackDelay, Phaser, Tremolo};
-use super::shaper::{clipping_curve, WaveShaper};
+use super::shaper::{WaveShaper, clipping_curve};
 
 /// An enabled pedal as the UI sends it, in signal-chain order.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -31,11 +31,20 @@ pub struct PedalSpec {
 impl PedalSpec {
     /// `(p.name ?? default) / 100`
     fn knob(&self, name: &str, default: f64) -> f64 {
-        self.params.get(name).copied().filter(|v| v.is_finite()).unwrap_or(default) / 100.0
+        self.params
+            .get(name)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
+            / 100.0
     }
 
     fn raw(&self, name: &str, default: f64) -> f64 {
-        self.params.get(name).copied().filter(|v| v.is_finite()).unwrap_or(default)
+        self.params
+            .get(name)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
     }
 
     fn is_pre(&self) -> bool {
@@ -115,20 +124,20 @@ impl Pedal {
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         match self {
-            Pedal::Comp { comp, out_gain } => comp.process(x) * *out_gain,
-            Pedal::Drive(d) => d.process(x),
-            Pedal::Klon(k) => {
+            Self::Comp { comp, out_gain } => comp.process(x) * *out_gain,
+            Self::Drive(d) => d.process(x),
+            Self::Klon(k) => {
                 let wet = k.shaper.process(x * k.wet_drive) * k.wet_mix;
                 k.dry_line.write(x);
                 let dry = k.dry_line.read(k.dry_delay + 1.0);
                 k.shelf.process(dry * k.dry + wet) * k.out_gain
             }
-            Pedal::Eq([b, m, t]) => t.process(m.process(b.process(x))),
-            Pedal::Chorus(c) => c.process(x),
-            Pedal::Delay(d) => d.process(x),
-            Pedal::Phaser(p) => p.process(x),
-            Pedal::Tremolo(t) => t.process(x),
-            Pedal::Reverb(r) => r.process(x),
+            Self::Eq([b, m, t]) => t.process(m.process(b.process(x))),
+            Self::Chorus(c) => c.process(x),
+            Self::Delay(d) => d.process(x),
+            Self::Phaser(p) => p.process(x),
+            Self::Tremolo(t) => t.process(x),
+            Self::Reverb(r) => r.process(x),
         }
     }
 }
@@ -144,7 +153,11 @@ pub struct ReverbIr {
 impl ReverbIr {
     fn channel(&self, right: bool) -> ReverbChannel {
         let ir = if right { &self.right } else { &self.left };
-        ReverbChannel { conv: Convolver::from_partitions(Arc::clone(ir)), dry: self.dry, wet: self.wet }
+        ReverbChannel {
+            conv: Convolver::from_partitions(Arc::clone(ir)),
+            dry: self.dry,
+            wet: self.wet,
+        }
     }
 }
 
@@ -191,8 +204,12 @@ fn bq(kind: BiquadKind, sr: f64, f: f64, q: f64, g: f64) -> Biquad {
 }
 
 /// Prepares a pedal (allocating, including any reverb IR FFTs). `None` for unknown types.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Flat dispatch table mapping each pedal kind to its DSP topology"
+)]
 fn prepare(spec: &PedalSpec, sr: f64) -> Option<Stage> {
-    use BiquadKind::*;
+    use BiquadKind::{Highpass, Highshelf, Lowpass, Lowshelf, Peaking};
     let s = spec.clone();
     let mono = |f: Box<dyn Fn() -> Pedal + Send>| Some(Stage::Mono(f));
     match spec.kind.as_str() {
@@ -206,10 +223,17 @@ fn prepare(spec: &PedalSpec, sr: f64) -> Option<Stage> {
                 attack_sec: 0.004,
                 release_sec: 0.16,
             };
-            Pedal::Comp { comp: Compressor::new(sr as f32, settings), out_gain: (0.65 + level * 1.1) as f32 }
+            Pedal::Comp {
+                comp: Compressor::new(sr as f32, settings),
+                out_gain: (0.65 + level * 1.1) as f32,
+            }
         })),
         "ts808" => mono(Box::new(move || {
-            let (drive, tone, level) = (s.knob("drive", 25.0), s.knob("tone", 65.0), s.knob("level", 70.0));
+            let (drive, tone, level) = (
+                s.knob("drive", 25.0),
+                s.knob("tone", 65.0),
+                s.knob("level", 70.0),
+            );
             Pedal::Drive(Drive {
                 pre: vec![
                     bq(Highpass, sr, 85.0, 0.71, 0.0),
@@ -223,7 +247,11 @@ fn prepare(spec: &PedalSpec, sr: f64) -> Option<Stage> {
             })
         })),
         "klon" => mono(Box::new(move || {
-            let (gain, treble, output) = (s.knob("gain", 40.0), s.knob("treble", 58.0), s.knob("output", 70.0));
+            let (gain, treble, output) = (
+                s.knob("gain", 40.0),
+                s.knob("treble", 58.0),
+                s.knob("output", 70.0),
+            );
             let shaper = drive_shaper(1.8 + gain * 8.0, 0.18, false, 2);
             Pedal::Klon(Klon {
                 dry_line: DelayLine::new(sr, 0.002),
@@ -245,15 +273,37 @@ fn prepare(spec: &PedalSpec, sr: f64) -> Option<Stage> {
                 "rat" => s.knob("distortion", 70.0),
                 _ => s.knob("gain", 80.0),
             };
-            let level = if kind == "rat" { s.knob("volume", 68.0) } else { s.knob("level", 65.0) };
+            let level = if kind == "rat" {
+                s.knob("volume", 68.0)
+            } else {
+                s.knob("level", 65.0)
+            };
             let eq = match kind {
                 "metal-dist" => bq(Peaking, sr, 820.0, 1.2, -s.knob("scoop", 65.0) * 11.0),
                 // The Rat's filter works in reverse: higher = darker.
-                "rat" => bq(Lowpass, sr, 5600.0 - s.knob("filter", 45.0) * 3900.0, DEFAULT_Q, 0.0),
-                _ => bq(Lowpass, sr, 1900.0 + s.knob("tone", 50.0) * 4400.0, DEFAULT_Q, 0.0),
+                "rat" => bq(
+                    Lowpass,
+                    sr,
+                    5600.0 - s.knob("filter", 45.0) * 3900.0,
+                    DEFAULT_Q,
+                    0.0,
+                ),
+                _ => bq(
+                    Lowpass,
+                    sr,
+                    1900.0 + s.knob("tone", 50.0) * 4400.0,
+                    DEFAULT_Q,
+                    0.0,
+                ),
             };
             Pedal::Drive(Drive {
-                pre: vec![bq(Highpass, sr, if metal { 115.0 } else { 95.0 }, DEFAULT_Q, 0.0)],
+                pre: vec![bq(
+                    Highpass,
+                    sr,
+                    if metal { 115.0 } else { 95.0 },
+                    DEFAULT_Q,
+                    0.0,
+                )],
                 pre_gain: (1.6 + drive * if metal { 8.5 } else { 6.0 }) as f32,
                 shaper: drive_shaper(
                     4.0 + drive * if metal { 28.0 } else { 18.0 },
@@ -290,7 +340,11 @@ fn prepare(spec: &PedalSpec, sr: f64) -> Option<Stage> {
             ))
         })),
         "blues-driver" => mono(Box::new(move || {
-            let (gain, tone, level) = (s.knob("gain", 48.0), s.knob("tone", 55.0), s.knob("level", 68.0));
+            let (gain, tone, level) = (
+                s.knob("gain", 48.0),
+                s.knob("tone", 55.0),
+                s.knob("level", 68.0),
+            );
             Pedal::Drive(Drive {
                 pre: vec![bq(Highpass, sr, 72.0, DEFAULT_Q, 0.0)],
                 pre_gain: (1.1 + gain * 4.4) as f32,
@@ -300,7 +354,11 @@ fn prepare(spec: &PedalSpec, sr: f64) -> Option<Stage> {
             })
         })),
         "fuzz" => mono(Box::new(move || {
-            let (sustain, tone, volume) = (s.knob("sustain", 75.0), s.knob("tone", 50.0), s.knob("volume", 65.0));
+            let (sustain, tone, volume) = (
+                s.knob("sustain", 75.0),
+                s.knob("tone", 50.0),
+                s.knob("volume", 65.0),
+            );
             Pedal::Drive(Drive {
                 pre: Vec::new(),
                 pre_gain: (2.4 + sustain * 12.0) as f32,
@@ -312,8 +370,20 @@ fn prepare(spec: &PedalSpec, sr: f64) -> Option<Stage> {
                 out_gain: (0.34 + volume * 0.72) as f32,
             })
         })),
-        "phaser" => mono(Box::new(move || Pedal::Phaser(Phaser::new(sr, s.knob("speed", 35.0), s.knob("depth", 70.0))))),
-        "tremolo" => mono(Box::new(move || Pedal::Tremolo(Tremolo::new(sr, s.knob("rate", 45.0), s.knob("depth", 55.0))))),
+        "phaser" => mono(Box::new(move || {
+            Pedal::Phaser(Phaser::new(
+                sr,
+                s.knob("speed", 35.0),
+                s.knob("depth", 70.0),
+            ))
+        })),
+        "tremolo" => mono(Box::new(move || {
+            Pedal::Tremolo(Tremolo::new(
+                sr,
+                s.knob("rate", 45.0),
+                s.knob("depth", 55.0),
+            ))
+        })),
         "reverb" => {
             let decay = 0.4 + spec.knob("decay", 45.0) * 2.4;
             let mix = spec.knob("mix", 26.0);
@@ -344,8 +414,15 @@ pub struct PedalChain {
 }
 
 impl PedalChain {
-    pub fn empty() -> Self {
-        Self { pre: Vec::new(), post_mono: Vec::new(), split: None, post_left: Vec::new(), post_right: Vec::new(), unknown: Vec::new() }
+    pub const fn empty() -> Self {
+        Self {
+            pre: Vec::new(),
+            post_mono: Vec::new(),
+            split: None,
+            post_left: Vec::new(),
+            post_right: Vec::new(),
+            unknown: Vec::new(),
+        }
     }
 
     /// Builds the chain for `specs` (enabled pedals in order). Allocates: off the audio thread.
@@ -392,8 +469,14 @@ impl PedalChain {
         match self.split.as_mut() {
             None => (y, y),
             Some((rl, rr)) => {
-                let l = self.post_left.iter_mut().fold(rl.process(y), |s, p| p.process(s));
-                let r = self.post_right.iter_mut().fold(rr.process(y), |s, p| p.process(s));
+                let l = self
+                    .post_left
+                    .iter_mut()
+                    .fold(rl.process(y), |s, p| p.process(s));
+                let r = self
+                    .post_right
+                    .iter_mut()
+                    .fold(rr.process(y), |s, p| p.process(s));
                 (l, r)
             }
         }
@@ -406,17 +489,37 @@ mod tests {
 
     const SR: f64 = 48_000.0;
     const ALL: [&str; 14] = [
-        "comp", "ts808", "klon", "blues-driver", "ds1", "rat", "fuzz", "metal-dist", "eq7", "phaser", "chorus",
-        "tremolo", "delay", "reverb",
+        "comp",
+        "ts808",
+        "klon",
+        "blues-driver",
+        "ds1",
+        "rat",
+        "fuzz",
+        "metal-dist",
+        "eq7",
+        "phaser",
+        "chorus",
+        "tremolo",
+        "delay",
+        "reverb",
     ];
 
     fn spec(kind: &str, position: &str) -> PedalSpec {
-        PedalSpec { kind: kind.into(), position: position.into(), params: HashMap::new() }
+        PedalSpec {
+            kind: kind.into(),
+            position: position.into(),
+            params: HashMap::new(),
+        }
     }
 
     fn run_post(chain: &mut PedalChain, n: usize) -> (Vec<f32>, Vec<f32>) {
         (0..n)
-            .map(|i| chain.process_post(0.25 * (2.0 * std::f32::consts::PI * 196.0 * i as f32 / SR as f32).sin()))
+            .map(|i| {
+                chain.process_post(
+                    0.25 * (2.0 * std::f32::consts::PI * 196.0 * i as f32 / SR as f32).sin(),
+                )
+            })
             .unzip()
     }
 
@@ -427,7 +530,10 @@ mod tests {
             assert!(chain.unknown.is_empty(), "{kind}");
             let (l, r) = run_post(&mut chain, 48_000);
             for (a, b) in l.iter().zip(&r) {
-                assert!(a.is_finite() && b.is_finite() && a.abs() < 4.0 && b.abs() < 4.0, "{kind}: {a} {b}");
+                assert!(
+                    a.is_finite() && b.is_finite() && a.abs() < 4.0 && b.abs() < 4.0,
+                    "{kind}: {a} {b}"
+                );
             }
             let peak = l[24_000..].iter().fold(0.0f32, |m, s| m.max(s.abs()));
             assert!(peak > 0.01, "{kind} should pass signal, peak {peak}");
@@ -438,7 +544,7 @@ mod tests {
         let w = 2.0 * std::f64::consts::PI * freq / SR;
         let (mut s1, mut s2) = (0.0f64, 0.0f64);
         for &v in x {
-            let s0 = v as f64 + 2.0 * w.cos() * s1 - s2;
+            let s0 = f64::from(v) + 2.0 * w.cos() * s1 - s2;
             s2 = s1;
             s1 = s0;
         }
@@ -452,10 +558,18 @@ mod tests {
             let mut chain = PedalChain::build(&[spec(kind, "post")], SR);
             let (l, _) = run_post(&mut chain, 48_000);
             let tail = &l[24_000..];
-            let h: f64 = (2..=5).map(|k| goertzel(tail, 196.0 * k as f64)).sum();
+            let h: f64 = (2..=5).map(|k| goertzel(tail, 196.0 * f64::from(k))).sum();
             h / goertzel(tail, 196.0)
         };
-        for kind in ["ts808", "ds1", "rat", "metal-dist", "fuzz", "blues-driver", "klon"] {
+        for kind in [
+            "ts808",
+            "ds1",
+            "rat",
+            "metal-dist",
+            "fuzz",
+            "blues-driver",
+            "klon",
+        ] {
             let r = thd(kind);
             assert!(r > 1e-3, "{kind} harmonic ratio {r:.2e}");
         }
@@ -472,7 +586,10 @@ mod tests {
         assert_eq!(l, r);
         let mut wet = PedalChain::build(&[spec("reverb", "post"), spec("tremolo", "post")], SR);
         let (l, r) = run_post(&mut wet, 24_000);
-        assert!(l.iter().zip(&r).any(|(a, b)| (a - b).abs() > 1e-4), "reverb should decorrelate L and R");
+        assert!(
+            l.iter().zip(&r).any(|(a, b)| (a - b).abs() > 1e-4),
+            "reverb should decorrelate L and R"
+        );
     }
 
     #[test]
@@ -497,12 +614,17 @@ mod tests {
         quiet.params.insert("treble".into(), 0.0);
         let mut chain = PedalChain::build(&[quiet], SR);
         let (l, _) = run_post(&mut chain, 9600);
-        let peak = l[4800..].iter().fold(0.0f32, |m, s| m.max(s.abs())) as f64;
+        let peak = f64::from(l[4800..].iter().fold(0.0f32, |m, s| m.max(s.abs())));
         let expected = 0.25
-            * Biquad::new(BiquadKind::Lowshelf, SR, 140.0, DEFAULT_Q, -10.0).magnitude_at(SR, 196.0)
+            * Biquad::new(BiquadKind::Lowshelf, SR, 140.0, DEFAULT_Q, -10.0)
+                .magnitude_at(SR, 196.0)
             * Biquad::new(BiquadKind::Peaking, SR, 850.0, 1.0, -10.0).magnitude_at(SR, 196.0)
-            * Biquad::new(BiquadKind::Highshelf, SR, 2800.0, DEFAULT_Q, -10.0).magnitude_at(SR, 196.0);
-        assert!((peak - expected).abs() < 0.01 * expected, "peak {peak} vs {expected}");
+            * Biquad::new(BiquadKind::Highshelf, SR, 2800.0, DEFAULT_Q, -10.0)
+                .magnitude_at(SR, 196.0);
+        assert!(
+            (peak - expected).abs() < 0.01 * expected,
+            "peak {peak} vs {expected}"
+        );
     }
 
     #[test]
@@ -523,30 +645,38 @@ mod tests {
     /// alignment (Chromium's oversampling and compressor look-ahead add latency) and level.
     /// `PEDAL_REF_DIR=… cargo test --release -- --ignored pedal_parity --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "Requires PEDAL_REF_DIR browser reference captures; run with --ignored"]
     fn pedal_parity_with_web_audio() {
         let dir = std::env::var("PEDAL_REF_DIR").expect("PEDAL_REF_DIR");
         let read = |name: &str| -> Vec<f32> {
             std::fs::read(format!("{dir}/{name}.f32"))
                 .unwrap()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect()
         };
         let input = read("input");
-        let energy = |x: &[f32]| x.iter().map(|&v| (v as f64).powi(2)).sum::<f64>();
+        let energy = |x: &[f32]| x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
         for kind in ALL {
             let reference = read(kind);
             let mut chain = PedalChain::build(&[spec(kind, "post")], SR);
-            let (native, native_r): (Vec<f32>, Vec<f32>) = input.iter().map(|&x| chain.process_post(x)).unzip();
+            let (native, native_r): (Vec<f32>, Vec<f32>) =
+                input.iter().map(|&x| chain.process_post(x)).unzip();
             let window = 4_800..input.len() - 800;
             if kind == "reverb" {
                 // Different noise, same recipe: compare the level of the wet tail in both channels.
                 let reference_r = read("reverb_R");
                 let ratio_l = energy(&native[window.clone()]) / energy(&reference[window.clone()]);
-                let ratio_r = energy(&native_r[window.clone()]) / energy(&reference_r[window.clone()]);
-                println!("{kind:13} level ratio L {:.3} R {:.3} (dB {:+.2} / {:+.2})", ratio_l, ratio_r,
-                    10.0 * ratio_l.log10(), 10.0 * ratio_r.log10());
+                let ratio_r = energy(&native_r[window.clone()]) / energy(&reference_r[window]);
+                println!(
+                    "{kind:13} level ratio L {:.3} R {:.3} (dB {:+.2} / {:+.2})",
+                    ratio_l,
+                    ratio_r,
+                    10.0 * ratio_l.log10(),
+                    10.0 * ratio_r.log10()
+                );
                 continue;
             }
             let (mut best_lag, mut best_esr) = (0i64, f64::MAX);
@@ -554,8 +684,8 @@ mod tests {
                 let err: f64 = window
                     .clone()
                     .map(|i| {
-                        let j = (i as i64 + lag) as usize;
-                        (native[j] as f64 - reference[i] as f64).powi(2)
+                        let j = i.saturating_add_signed(lag as isize);
+                        (f64::from(native[j]) - f64::from(reference[i])).powi(2)
                     })
                     .sum();
                 let esr = err / energy(&reference[window.clone()]);
@@ -564,9 +694,14 @@ mod tests {
                     best_lag = lag;
                 }
             }
-            let aligned: Vec<f32> = window.clone().map(|i| native[(i as i64 + best_lag) as usize]).collect();
-            let level_db = 10.0 * (energy(&aligned) / energy(&reference[window.clone()])).log10();
-            println!("{kind:13} ESR {best_esr:.2e} at lag {best_lag:+} samples, level {level_db:+.2} dB");
+            let aligned: Vec<f32> = window
+                .clone()
+                .map(|i| native[i.saturating_add_signed(best_lag as isize)])
+                .collect();
+            let level_db = 10.0 * (energy(&aligned) / energy(&reference[window])).log10();
+            println!(
+                "{kind:13} ESR {best_esr:.2e} at lag {best_lag:+} samples, level {level_db:+.2} dB"
+            );
         }
     }
 }

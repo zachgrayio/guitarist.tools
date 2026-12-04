@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
@@ -61,8 +61,12 @@ impl VideoRecordingManager {
         let final_path = resolve_unique_video_path(movies_dir, &clean_name);
         let part_path = build_part_path(&final_path);
 
-        let file = File::create(&part_path)
-            .map_err(|e| format!("Failed to create recording file {}: {e}", part_path.display()))?;
+        let file = File::create(&part_path).map_err(|e| {
+            format!(
+                "Failed to create recording file {}: {e}",
+                part_path.display()
+            )
+        })?;
 
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         let session_id = format!("rec-{}-{seq}", std::process::id());
@@ -178,7 +182,7 @@ pub fn sanitize_video_filename(raw_name: &str) -> String {
     let ext = Path::new(base)
         .extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .filter(|e| ALLOWED_VIDEO_EXTENSIONS.contains(&e.as_str()))
         .unwrap_or_else(|| "mp4".to_string());
 
@@ -230,10 +234,10 @@ pub fn resolve_unique_video_path(dir: &Path, filename: &str) -> PathBuf {
 }
 
 fn build_part_path(final_path: &Path) -> PathBuf {
-    let mut name = final_path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "guitar-session.mp4".into());
+    let mut name = final_path.file_name().map_or_else(
+        || "guitar-session.mp4".into(),
+        std::ffi::OsStr::to_os_string,
+    );
     name.push(".part");
     final_path.with_file_name(name)
 }
@@ -265,23 +269,35 @@ mod tests {
 
     #[test]
     fn streams_chunks_atomically_into_movies_dir_and_handles_collisions() {
-        let dir = std::env::temp_dir().join(format!(
-            "guitarist-tools-rec-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("guitarist-tools-rec-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mgr = VideoRecordingManager::new();
 
-        let s1 = mgr.begin_session(&dir, "Run To The Hills.mp4").expect("begin s1");
+        let s1 = mgr
+            .begin_session(&dir, "Run To The Hills.mp4")
+            .expect("begin s1");
         assert!(s1.target_path.ends_with("Run To The Hills.mp4"));
-        assert_eq!(mgr.append_chunk(&s1.session_id, b"hello ").expect("chunk 1"), 6);
-        assert_eq!(mgr.append_chunk(&s1.session_id, b"video").expect("chunk 2"), 11);
+        assert_eq!(
+            mgr.append_chunk(&s1.session_id, b"hello ")
+                .expect("chunk 1"),
+            6
+        );
+        assert_eq!(
+            mgr.append_chunk(&s1.session_id, b"video").expect("chunk 2"),
+            11
+        );
         let saved1 = mgr.finish_session(&s1.session_id).expect("finish s1");
         assert_eq!(saved1.bytes_written, 11);
-        assert_eq!(fs::read(&saved1.saved_path).expect("read s1"), b"hello video");
+        assert_eq!(
+            fs::read(&saved1.saved_path).expect("read s1"),
+            b"hello video"
+        );
 
         // Second recording with same name gets unique suffix (2)
-        let s2 = mgr.begin_session(&dir, "Run To The Hills.mp4").expect("begin s2");
+        let s2 = mgr
+            .begin_session(&dir, "Run To The Hills.mp4")
+            .expect("begin s2");
         assert!(s2.target_path.ends_with("Run To The Hills (2).mp4"));
         mgr.cancel_session(&s2.session_id);
         assert!(!Path::new(&s2.target_path).exists());

@@ -76,7 +76,7 @@ pub struct DiagnosticRecorder {
 }
 
 impl DiagnosticRecorder {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             active: false,
             config: None,
@@ -90,7 +90,7 @@ impl DiagnosticRecorder {
 
     pub fn start(&mut self, config: RhythmDiagnosticConfig, max_secs: f64) {
         let clamped_secs = max_secs.clamp(2.0, MAX_DIAG_SECONDS as f64);
-        let max_frames = ((config.sample_rate.max(8000) as f64) * clamped_secs).round() as usize;
+        let max_frames = (f64::from(config.sample_rate.max(8000)) * clamped_secs).round() as usize;
         self.active = true;
         self.config = Some(config);
         self.max_frames = max_frames;
@@ -164,7 +164,8 @@ impl DiagnosticRecorder {
         }
 
         let duration_secs =
-            ((self.audio_frames.len() as f64 / config.sample_rate.max(8000) as f64) * 100.0).round()
+            ((self.audio_frames.len() as f64 / f64::from(config.sample_rate.max(8000))) * 100.0)
+                .round()
                 / 100.0;
 
         let summary = RhythmDiagnosticSummary {
@@ -206,7 +207,7 @@ pub fn write_float32_wav(path: &Path, sample_rate: u32, frames: &[[f32; 4]]) -> 
     let channels = DIAG_CHANNELS as u16;
     let bits_per_sample: u16 = 32;
     let block_align = channels * (bits_per_sample / 8);
-    let byte_rate = sample_rate * (block_align as u32);
+    let byte_rate = sample_rate * u32::from(block_align);
     let data_bytes = (frames.len() * (block_align as usize)) as u32;
     let riff_size = 36u32.saturating_add(data_bytes);
 

@@ -15,9 +15,9 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withCargoEnv } from './cargo-env.mjs';
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PKG_PATH = resolve(ROOT_DIR, 'package.json');
@@ -85,16 +85,6 @@ function computeNextVersion(currentVersion, bump) {
   throw new Error(`Invalid bump target "${bump}". Use patch, minor, major, or X.Y.Z.`);
 }
 
-function withCargoEnv() {
-  const cargoBin = resolve(homedir(), '.cargo', 'bin');
-  const sep = process.platform === 'win32' ? ';' : ':';
-  const currentPath = process.env.PATH ?? '';
-  return {
-    ...process.env,
-    PATH: currentPath.includes(cargoBin) ? currentPath : `${cargoBin}${sep}${currentPath}`,
-  };
-}
-
 function hasCommand(cmd) {
   const res = spawnSync(cmd, ['--version'], {
     cwd: ROOT_DIR,
@@ -150,14 +140,18 @@ function updateCargoTomlVersion(filePath, nextVersion) {
 }
 
 function runQualityChecks({ dryRun }) {
-  console.log('\n1. Running quality checks (Vitest, ESLint, Vite build, Rust tests)...');
+  console.log(
+    '\n1. Running quality checks (Vitest, ESLint, Vite build, Rust fmt/clippy/tests)...',
+  );
   runCmd('npm', ['run', 'test'], { dryRun });
   runCmd('npm', ['run', 'lint'], { dryRun });
   runCmd('npm', ['run', 'build'], { dryRun });
   if (hasCommand('cargo')) {
-    runCmd('cargo', ['test', '--manifest-path', 'src-tauri/Cargo.toml'], { dryRun });
+    runCmd('npm', ['run', 'rust:fmt:check'], { dryRun });
+    runCmd('npm', ['run', 'rust:clippy'], { dryRun });
+    runCmd('npm', ['run', 'rust:test'], { dryRun });
   } else {
-    console.log('  (cargo not found locally — Rust tests will still run in GitHub Actions)');
+    console.log('  (cargo not found locally — Rust checks will still run in GitHub Actions)');
   }
 }
 

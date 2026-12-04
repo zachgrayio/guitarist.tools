@@ -4,8 +4,8 @@
 //! side only ever writes `write_pos`, the other only `read_pos`; both are monotonically
 //! increasing counters, so `write_pos - read_pos` is the fill level without wrap ambiguity.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 pub struct SampleRing {
     slots: Box<[AtomicU32]>,
@@ -83,17 +83,25 @@ const MAX_EXTRA_BUFFERS: usize = 2;
 impl DriftPolicy {
     pub fn for_buffer(buffer_frames: usize) -> Self {
         let buffer = buffer_frames.max(16);
-        Self { buffer, target: buffer, ceiling: buffer * 3 }
+        Self {
+            buffer,
+            target: buffer,
+            ceiling: buffer * 3,
+        }
     }
 
     /// One more buffer of cushion after an underrun, until the maximum.
     pub fn grown(self) -> Self {
         let target = (self.target + self.buffer).min(self.buffer * (1 + MAX_EXTRA_BUFFERS));
-        Self { target, ceiling: target + self.buffer * 2, ..self }
+        Self {
+            target,
+            ceiling: target + self.buffer * 2,
+            ..self
+        }
     }
 
     /// Samples to drop given the current fill.
-    pub fn excess(&self, fill: usize) -> usize {
+    pub const fn excess(&self, fill: usize) -> usize {
         if fill > self.ceiling {
             fill - self.target
         } else {

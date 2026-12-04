@@ -13,7 +13,7 @@ fn main() {
         println!("cargo:rustc-cfg=webkit_needs_dmabuf_workaround");
     }
 
-    tauri_build::build()
+    tauri_build::build();
 }
 
 fn webkit_version() -> Option<(u32, u32)> {

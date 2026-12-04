@@ -68,7 +68,11 @@ pub fn resolve_uv_asset(os: &str, arch: &str) -> Option<UvAssetSpec> {
 }
 
 pub fn uv_binary_path(storage: &DesktopStorage) -> PathBuf {
-    let name = if cfg!(target_os = "windows") { "uv.exe" } else { "uv" };
+    let name = if cfg!(target_os = "windows") {
+        "uv.exe"
+    } else {
+        "uv"
+    };
     storage.data_dir().join("bin").join(name)
 }
 
@@ -83,7 +87,7 @@ pub fn find_existing_uv(storage: &DesktopStorage, path_env: &str) -> Option<Path
         return Some(local);
     }
 
-    let mut candidates = vec![PathBuf::from(if cfg!(target_os = "windows") {
+    let candidates = vec![PathBuf::from(if cfg!(target_os = "windows") {
         "uv.exe"
     } else {
         "uv"
@@ -118,8 +122,7 @@ pub fn ensure_uv_binary(
     })?;
 
     let bin_dir = storage.data_dir().join("bin");
-    fs::create_dir_all(&bin_dir)
-        .map_err(|e| format!("Failed to create app bin directory: {e}"))?;
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("Failed to create app bin directory: {e}"))?;
 
     let archive_path = bin_dir.join(spec.archive_name);
     let url = format!("{UV_RELEASE_BASE}/{}", spec.archive_name);
@@ -185,17 +188,17 @@ pub fn extract_concise_stderr(stderr: &str) -> String {
         })
         .collect();
 
-    let chosen = if !priority.is_empty() {
-        let start = priority.len().saturating_sub(2);
-        priority[start..].join(" | ")
-    } else {
+    let max_len = 320;
+    let chosen = if priority.is_empty() {
         let start = non_empty.len().saturating_sub(3);
         non_empty[start..].join(" ")
+    } else {
+        let start = priority.len().saturating_sub(2);
+        priority[start..].join(" | ")
     };
 
-    const MAX_LEN: usize = 320;
-    if chosen.chars().count() > MAX_LEN {
-        let truncated: String = chosen.chars().take(MAX_LEN).collect();
+    if chosen.chars().count() > max_len {
+        let truncated: String = chosen.chars().take(max_len).collect();
         format!("{truncated}…")
     } else {
         chosen
@@ -258,12 +261,8 @@ fn pick_torch_backend(uv: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn default_torch_backend(linux: bool) -> &'static str {
-    if linux {
-        "cpu"
-    } else {
-        "auto"
-    }
+const fn default_torch_backend(linux: bool) -> &'static str {
+    if linux { "cpu" } else { "auto" }
 }
 
 /// True when the user explicitly asked uv to provision a non-CPU PyTorch
@@ -274,9 +273,9 @@ pub fn gpu_backend_requested() -> bool {
 }
 
 fn backend_requests_gpu(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|value| {
-        !value.is_empty() && !value.eq_ignore_ascii_case("cpu")
-    })
+    value
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("cpu"))
 }
 
 /// Installs packages or a requirements file into `venv_python` using `uv pip install`.
@@ -309,9 +308,7 @@ pub fn uv_pip_install(
     }
     apply_no_window(&mut cmd);
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("{error_prefix}: {e}"))?;
+    let output = cmd.output().map_err(|e| format!("{error_prefix}: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = extract_concise_stderr(&stderr);
@@ -371,15 +368,16 @@ pub fn extract_zip(archive_path: &Path, out_dir: &Path) -> Result<(), String> {
         let mut entry = archive
             .by_index(idx)
             .map_err(|e| format!("Corrupt zip entry: {e}"))?;
-        let rel_path = entry
-            .enclosed_name()
-            .ok_or_else(|| format!("Rejected unsafe zip entry path: {}", entry.name()))?
-            .to_path_buf();
+        let rel_path = entry.enclosed_name().ok_or_else(|| {
+            let raw = entry.name().unwrap_or_else(|_| "<invalid utf-8>".into());
+            format!("Rejected unsafe zip entry path: {raw}")
+        })?;
         let target_path = out_dir.join(&rel_path);
 
         if entry.is_dir() {
-            fs::create_dir_all(&target_path)
-                .map_err(|e| format!("Failed to create directory {}: {e}", target_path.display()))?;
+            fs::create_dir_all(&target_path).map_err(|e| {
+                format!("Failed to create directory {}: {e}", target_path.display())
+            })?;
             continue;
         }
         if let Some(parent) = target_path.parent() {
@@ -415,10 +413,10 @@ fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
         if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some(target_name) {
             return Some(path);
         }
-        if path.is_dir() {
-            if let Some(found) = find_file_recursive(&path, target_name) {
-                return Some(found);
-            }
+        if path.is_dir()
+            && let Some(found) = find_file_recursive(&path, target_name)
+        {
+            return Some(found);
         }
     }
     None
@@ -489,8 +487,8 @@ mod tests {
     #[test]
     fn extracts_zip_in_pure_rust_and_rejects_path_traversal() {
         use std::io::Write;
-        use zip::write::SimpleFileOptions;
         use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
 
         let base = std::env::temp_dir().join(format!("gt-uv-zip-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -501,7 +499,8 @@ mod tests {
         {
             let f = File::create(&good_zip).unwrap();
             let mut zw = ZipWriter::new(f);
-            zw.start_file("uv-dir/uv.exe", SimpleFileOptions::default()).unwrap();
+            zw.start_file("uv-dir/uv.exe", SimpleFileOptions::default())
+                .unwrap();
             zw.write_all(b"MZ-test-payload").unwrap();
             zw.finish().unwrap();
         }
@@ -515,7 +514,8 @@ mod tests {
         {
             let f = File::create(&bad_zip).unwrap();
             let mut zw = ZipWriter::new(f);
-            zw.start_file("../escape.txt", SimpleFileOptions::default()).unwrap();
+            zw.start_file("../escape.txt", SimpleFileOptions::default())
+                .unwrap();
             zw.write_all(b"evil").unwrap();
             zw.finish().unwrap();
         }

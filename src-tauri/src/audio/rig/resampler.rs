@@ -13,11 +13,13 @@ const KAISER_BETA: f64 = 8.0;
 const ALIGN_SAMPLES: usize = 4;
 
 fn bessel_i0(x: f64) -> f64 {
-    let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
-    while term > 1e-12 * sum {
-        term *= (x / (2.0 * k)).powi(2);
+    let (mut sum, mut term) = (1.0, 1.0);
+    for k in 1_u32..100 {
+        if term <= 1e-12 * sum {
+            break;
+        }
+        term *= (x / (2.0 * f64::from(k))).powi(2);
         sum += term;
-        k += 1.0;
     }
     sum
 }
@@ -47,25 +49,38 @@ impl Resampler {
             let frac = p as f64 / PHASES as f64;
             let row = &mut table[p * TAPS..(p + 1) * TAPS];
             let mut sum = 0.0;
-            for (t, coef) in row.iter_mut().enumerate() {
-                // Tap t multiplies buf[i + t - (HALF_TAPS - 1)]; its distance from pos is x.
-                let x = frac - (t as f64 - (HALF_TAPS as f64 - 1.0));
-                let u = 2.0 * fc * x;
-                let sinc = if u.abs() < 1e-12 { 1.0 } else { (std::f64::consts::PI * u).sin() / (std::f64::consts::PI * u) };
-                let r = x / HALF_TAPS as f64;
-                let w = if r.abs() >= 1.0 { 0.0 } else { bessel_i0(KAISER_BETA * (1.0 - r * r).sqrt()) / i0_beta };
-                let h = 2.0 * fc * sinc * w;
-                *coef = h as f32;
-                sum += h;
+            for (tap_idx, coef) in row.iter_mut().enumerate() {
+                // Tap `tap_idx` multiplies buf[i + tap_idx - (HALF_TAPS - 1)]; its distance from pos is dist.
+                let dist = frac - (tap_idx as f64 - (HALF_TAPS as f64 - 1.0));
+                let scaled = 2.0 * fc * dist;
+                let sinc = if scaled.abs() < 1e-12 {
+                    1.0
+                } else {
+                    (std::f64::consts::PI * scaled).sin() / (std::f64::consts::PI * scaled)
+                };
+                let norm_r = dist / HALF_TAPS as f64;
+                let window = if norm_r.abs() >= 1.0 {
+                    0.0
+                } else {
+                    bessel_i0(KAISER_BETA * (1.0 - norm_r * norm_r).sqrt()) / i0_beta
+                };
+                let tap_val = 2.0 * fc * sinc * window;
+                *coef = tap_val as f32;
+                sum += tap_val;
             }
             // Unity DC gain for every phase.
             for coef in row.iter_mut() {
-                *coef = (*coef as f64 / sum) as f32;
+                *coef = (f64::from(*coef) / sum) as f32;
             }
         }
         let mut buf = Vec::with_capacity(TAPS * 2 + max_block * 2);
         buf.resize(HALF_TAPS - 1, 0.0);
-        Self { step: in_rate / out_rate, table, buf, pos: (HALF_TAPS - 1) as f64 }
+        Self {
+            step: in_rate / out_rate,
+            table,
+            buf,
+            pos: (HALF_TAPS - 1) as f64,
+        }
     }
 
     /// Most outputs a call with `n` inputs can produce.
@@ -125,7 +140,13 @@ impl RateBridge {
         let back_max = down.max_output(inner_max);
         let mut fifo = Vec::with_capacity(back_max + max_block + ALIGN_SAMPLES * 4);
         fifo.resize(ALIGN_SAMPLES, 0.0);
-        Self { up, down, inner: vec![0.0; inner_max], back: vec![0.0; back_max], fifo }
+        Self {
+            up,
+            down,
+            inner: vec![0.0; inner_max],
+            back: vec![0.0; back_max],
+            fifo,
+        }
     }
 
     /// Processes `io` in place through `f` at the inner rate. `io.len()` must not exceed the
@@ -154,11 +175,13 @@ mod tests {
     use super::*;
 
     fn sine(freq: f64, rate: f64, n: usize) -> Vec<f32> {
-        (0..n).map(|i| (2.0 * std::f64::consts::PI * freq * i as f64 / rate).sin() as f32 * 0.5).collect()
+        (0..n)
+            .map(|i| (2.0 * std::f64::consts::PI * freq * i as f64 / rate).sin() as f32 * 0.5)
+            .collect()
     }
 
     fn rms(x: &[f32]) -> f64 {
-        (x.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt()
+        (x.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / x.len() as f64).sqrt()
     }
 
     #[test]
@@ -171,7 +194,7 @@ mod tests {
             total_out += r.process(&[0.1; 64], &mut out);
             total_in += 64;
         }
-        let expected = total_in as f64 * 48_000.0 / 44_100.0;
+        let expected = f64::from(total_in) * 48_000.0 / 44_100.0;
         assert!((total_out as f64 - expected).abs() < (HALF_TAPS + 2) as f64);
     }
 
@@ -192,7 +215,7 @@ mod tests {
         for (j, &y) in out.iter().enumerate().skip(1000).take(40_000) {
             let t = (j as f64 - delay) / 48_000.0;
             let ideal = 0.5 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin();
-            err = err.max((y as f64 - ideal).abs());
+            err = err.max((f64::from(y) - ideal).abs());
         }
         assert!(err < 2e-3, "max error {err}");
     }
@@ -208,7 +231,9 @@ mod tests {
         // Find the delay by best match, then check the error.
         let (mut best_d, mut best_e) = (0, f64::MAX);
         for d in 0..80 {
-            let e: f64 = (5000..20_000).map(|i| (out[i] as f64 - input[i - d] as f64).powi(2)).sum();
+            let e: f64 = (5000..20_000)
+                .map(|i| (f64::from(out[i]) - f64::from(input[i - d])).powi(2))
+                .sum();
             if e < best_e {
                 best_e = e;
                 best_d = d;
@@ -216,7 +241,10 @@ mod tests {
         }
         let err_rms = (best_e / 15_000.0).sqrt();
         assert!(best_d < 45, "delay {best_d} samples");
-        assert!(err_rms < 0.01 * rms(&input[5000..20_000]), "rms error {err_rms} at delay {best_d}");
+        assert!(
+            err_rms < 0.01 * rms(&input[5000..20_000]),
+            "rms error {err_rms} at delay {best_d}"
+        );
     }
 
     #[test]
@@ -243,6 +271,10 @@ mod tests {
             let k = r.process(chunk, &mut scratch);
             out.extend_from_slice(&scratch[..k]);
         }
-        assert!(rms(&out[2000..]) < 0.02 * rms(&input), "alias rms {}", rms(&out[2000..]));
+        assert!(
+            rms(&out[2000..]) < 0.02 * rms(&input),
+            "alias rms {}",
+            rms(&out[2000..])
+        );
     }
 }

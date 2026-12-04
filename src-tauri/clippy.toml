@@ -1,0 +1,32 @@
+msrv = "1.100.1"
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
+cognitive-complexity-threshold = 25
+too-many-lines-threshold = 120
+too-many-arguments-threshold = 7
+doc-valid-idents = [
+  "CoreAudio",
+  "WASAPI",
+  "ALSA",
+  "AudioWorklet",
+  "FFmpeg",
+  "FFprobe",
+  "WebKitGTK",
+  "AppImage",
+  "FastAPI",
+  "PyTorch",
+  "ONNX",
+  "GitHub",
+  "macOS",
+  "NixOS",
+  "DirectSound",
+  "OpenGL",
+  "WebGL",
+  "WebGPU",
+  "YouTube",
+  "MusicXML",
+  "GuitarPro",
+  ".."
+]

@@ -1,5 +1,5 @@
 use cpal::traits::DeviceTrait;
-use cpal::{BufferSize, SampleFormat, SampleRate, StreamConfig, SupportedBufferSize};
+use cpal::{BufferSize, SampleFormat, StreamConfig, SupportedBufferSize};
 
 const FRACTAL_KEYWORDS: &[&str] = &["FRACTAL", "AXE-FX", "AM4", "FM3", "FM9"];
 
@@ -94,19 +94,18 @@ pub fn select_device<I: Iterator<Item = cpal::Device>>(
     fallback: Option<cpal::Device>,
 ) -> Option<cpal::Device> {
     let all: Vec<cpal::Device> = devices.collect();
-    if let Some(name) = requested_name {
-        if !name.trim().is_empty() {
-            if let Some(found) = all.iter().find(|d| d.name().ok().as_deref() == Some(name)) {
-                return Some(found.clone());
-            }
-        }
+    if let Some(name) = requested_name
+        && !name.trim().is_empty()
+        && let Some(found) = all
+            .iter()
+            .find(|d| d.description().is_ok_and(|desc| desc.name() == name))
+    {
+        return Some(found.clone());
     }
     // Prefer any connected guitar amp modeler or dedicated USB audio interface over built-in laptop I/O
     if let Some(iface) = all.iter().find(|d| {
-        d.name()
-            .ok()
-            .map(|n| is_guitar_interface_or_modeler(&n))
-            .unwrap_or(false)
+        d.description()
+            .is_ok_and(|desc| is_guitar_interface_or_modeler(desc.name()))
     }) {
         return Some(iface.clone());
     }
@@ -132,7 +131,7 @@ fn pick_best_buffer(supported: &SupportedBufferSize, requested: u32) -> (BufferS
     }
 }
 
-fn format_priority(fmt: SampleFormat) -> u8 {
+const fn format_priority(fmt: SampleFormat) -> u8 {
     match fmt {
         SampleFormat::F32 => 0,
         SampleFormat::I32 => 1,
@@ -172,20 +171,18 @@ pub fn resolve_stream_spec(
     }
     .map_err(|e| format!("Failed to read default audio config: {e}"))?;
 
-    let default_sr = default_cfg.sample_rate().0;
+    let default_sr = default_cfg.sample_rate();
     let default_channels = default_cfg.channels();
     let default_fmt = default_cfg.sample_format();
 
     let supported_ranges: Vec<cpal::SupportedStreamConfigRange> = if is_input {
         device
             .supported_input_configs()
-            .map(|iter| iter.collect())
-            .unwrap_or_default()
+            .map_or_default(Iterator::collect)
     } else {
         device
             .supported_output_configs()
-            .map(|iter| iter.collect())
-            .unwrap_or_default()
+            .map_or_default(Iterator::collect)
     };
 
     // Prefer ranges matching default channel count and F32 > I32 > I16 > U16 sample format
@@ -195,32 +192,29 @@ pub fn resolve_stream_spec(
             continue;
         }
         let matches_ch = r.channels() == default_channels;
-        let prefer_this = match best_range {
-            None => true,
-            Some(prev) => {
-                let prev_ch = prev.channels() == default_channels;
-                if matches_ch != prev_ch {
-                    matches_ch
-                } else {
-                    format_priority(r.sample_format()) < format_priority(prev.sample_format())
-                }
+        let prefer_this = best_range.is_none_or(|prev| {
+            let prev_ch = prev.channels() == default_channels;
+            if matches_ch == prev_ch {
+                format_priority(r.sample_format()) < format_priority(prev.sample_format())
+            } else {
+                matches_ch
             }
-        };
+        });
         if prefer_this {
             best_range = Some(r);
         }
     }
 
     if let Some(range) = best_range {
-        let min_sr = range.min_sample_rate().0;
-        let max_sr = range.max_sample_rate().0;
+        let min_sr = range.min_sample_rate();
+        let max_sr = range.max_sample_rate();
         let chosen_sr = pick_preferred_sample_rate(default_sr, min_sr, max_sr);
         let (buffer_size, effective_buffer_frames) =
             pick_best_buffer(range.buffer_size(), clamped_req);
         return Ok(ResolvedStreamSpec {
             config: StreamConfig {
                 channels: range.channels(),
-                sample_rate: SampleRate(chosen_sr),
+                sample_rate: chosen_sr,
                 buffer_size,
             },
             sample_format: range.sample_format(),
@@ -233,7 +227,7 @@ pub fn resolve_stream_spec(
     Ok(ResolvedStreamSpec {
         config: StreamConfig {
             channels: default_channels,
-            sample_rate: SampleRate(default_sr),
+            sample_rate: default_sr,
             buffer_size,
         },
         sample_format: default_fmt,
@@ -273,7 +267,9 @@ mod tests {
         assert!(is_fractal_device("Fractal Audio Systems AM4"));
         assert!(!is_fractal_device("Focusrite Scarlett 2i2 USB"));
         assert!(!is_guitar_interface_or_modeler("MacBook Pro Microphone"));
-        assert!(!is_guitar_interface_or_modeler("Realtek High Definition Audio"));
+        assert!(!is_guitar_interface_or_modeler(
+            "Realtek High Definition Audio"
+        ));
     }
 
     #[test]

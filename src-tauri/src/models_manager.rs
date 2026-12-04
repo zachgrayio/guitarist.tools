@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-use crate::runtime_pack::{download_file_verified, DownloadProgressEvent};
+use crate::runtime_pack::{DownloadProgressEvent, download_file_verified};
 use crate::sidecars;
 use crate::storage::DesktopStorage;
 
@@ -61,7 +61,9 @@ pub const LOCAL_MODEL_CATALOG: &[LocalModelSpec] = &[
         files: &[
             ModelFileSpec {
                 rel_path: "5c90dfd2-34c22ccb.th",
-                url: Some("https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th"),
+                url: Some(
+                    "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th",
+                ),
                 inline_content: None,
             },
             ModelFileSpec {
@@ -197,11 +199,10 @@ pub fn download_local_model(
             let id_owned = spec.id.to_string();
             let name_owned = spec.name.to_string();
             download_file_verified(url, &dest, None, |done, total| {
-                let pct = if total > 0 {
-                    Some(((done.saturating_mul(100)) / total).min(100) as u8)
-                } else {
-                    None
-                };
+                let pct = done
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .map(|p| p.min(100) as u8);
                 let _ = app_clone.emit(
                     "models:download-progress",
                     DownloadProgressEvent {
@@ -242,10 +243,19 @@ mod tests {
 
     #[test]
     fn finds_model_specs_by_id() {
-        assert_eq!(find_model_spec("htdemucs_6s").map(|s| s.id), Some("htdemucs_6s"));
+        assert_eq!(
+            find_model_spec("htdemucs_6s").map(|s| s.id),
+            Some("htdemucs_6s")
+        );
         assert_eq!(find_model_spec("mdx_hq4").map(|s| s.id), Some("mdx_hq4"));
-        assert_eq!(find_model_spec("beat_this").map(|s| s.id), Some("beat_this"));
-        assert_eq!(find_model_spec("bs_roformer").map(|s| s.id), Some("bs_roformer"));
+        assert_eq!(
+            find_model_spec("beat_this").map(|s| s.id),
+            Some("beat_this")
+        );
+        assert_eq!(
+            find_model_spec("bs_roformer").map(|s| s.id),
+            Some("bs_roformer")
+        );
         assert!(find_model_spec("qwen3-4b").is_none());
         assert!(find_model_spec("nonexistent").is_none());
     }

@@ -171,8 +171,9 @@ npm test
 npm run lint
 npm run build
 
-# 2. Rust desktop backend unit tests
-cargo test --manifest-path src-tauri/Cargo.toml
+# 2. Rust desktop backend format, clippy, and unit tests
+npm run rust:check
+# (Equivalent to: cargo fmt --check, cargo clippy --all-targets -- -D warnings, cargo test)
 
 # 3. Python sidecar tests (if touching src-tauri/tracks-engine)
 cd src-tauri/tracks-engine && pytest -q

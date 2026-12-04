@@ -128,7 +128,11 @@ where
     on_progress(completed, total.max(completed));
 
     let digest_bytes = hasher.finalize();
-    let actual_hex: String = digest_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let mut actual_hex = String::with_capacity(digest_bytes.len() * 2);
+    for b in digest_bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut actual_hex, "{b:02x}");
+    }
     if let Some(expected) = expected_sha256 {
         let norm_expected = expected.trim().to_ascii_lowercase();
         if actual_hex != norm_expected {
@@ -157,7 +161,10 @@ pub fn fetch_text(url: &str) -> Result<String, String> {
         .send()
         .map_err(|e| format!("Network error fetching {url}: {e}"))?;
     if !response.status().is_success() {
-        return Err(format!("HTTP {} fetching {url}", response.status().as_u16()));
+        return Err(format!(
+            "HTTP {} fetching {url}",
+            response.status().as_u16()
+        ));
     }
     response
         .text()
@@ -191,11 +198,16 @@ pub fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), String
             .path()
             .map_err(|e| format!("Invalid archive path: {e}"))?
             .into_owned();
-        if rel_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-        {
-            return Err(format!("Rejected unsafe archive entry path: {}", rel_path.display()));
+        if rel_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            return Err(format!(
+                "Rejected unsafe archive entry path: {}",
+                rel_path.display()
+            ));
         }
         entry
             .unpack_in(dest_dir)
@@ -238,31 +250,35 @@ pub fn install_verified_runtime_pack(
     let _ = fs::remove_dir_all(&staging_dir);
 
     let app_for_progress = app.clone();
-    download_file_verified(&archive_url, &archive_path, Some(&expected_sha), |done, total| {
-        let pct = if total > 0 {
-            Some(((done.saturating_mul(100)) / total).min(100) as u8)
-        } else {
-            None
-        };
-        let mb_done = done / (1024 * 1024);
-        let mb_total = total / (1024 * 1024);
-        let msg = if total > 0 {
-            format!("Downloading verified AI runtime pack ({mb_done} / {mb_total} MB)...")
-        } else {
-            format!("Downloading verified AI runtime pack ({mb_done} MB)...")
-        };
-        let _ = app_for_progress.emit("tracks:setup-log", msg);
-        let _ = app_for_progress.emit(
-            "models:download-progress",
-            DownloadProgressEvent {
-                id: "studio-runtime-pack".to_string(),
-                status: "Downloading Studio Runtime Pack".to_string(),
-                completed: done,
-                total,
-                percent: pct,
-            },
-        );
-    })?;
+    download_file_verified(
+        &archive_url,
+        &archive_path,
+        Some(&expected_sha),
+        |done, total| {
+            let pct = done
+                .saturating_mul(100)
+                .checked_div(total)
+                .map(|p| p.min(100) as u8);
+            let mb_done = done / (1024 * 1024);
+            let mb_total = total / (1024 * 1024);
+            let msg = if total > 0 {
+                format!("Downloading verified AI runtime pack ({mb_done} / {mb_total} MB)...")
+            } else {
+                format!("Downloading verified AI runtime pack ({mb_done} MB)...")
+            };
+            let _ = app_for_progress.emit("tracks:setup-log", msg);
+            let _ = app_for_progress.emit(
+                "models:download-progress",
+                DownloadProgressEvent {
+                    id: "studio-runtime-pack".to_string(),
+                    status: "Downloading Studio Runtime Pack".to_string(),
+                    completed: done,
+                    total,
+                    percent: pct,
+                },
+            );
+        },
+    )?;
 
     let _ = app.emit(
         "tracks:setup-log",
@@ -312,7 +328,10 @@ pub fn resolve_runtime_python_in_root(runtime_root: &Path) -> PathBuf {
             return cand.clone();
         }
     }
-    candidates.into_iter().next().unwrap_or_else(|| runtime_root.join("python"))
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| runtime_root.join("python"))
 }
 
 #[cfg(test)]

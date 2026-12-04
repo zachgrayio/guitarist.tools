@@ -16,7 +16,13 @@ pub struct CompressorSettings {
 
 impl CompressorSettings {
     /// The browser chain's output safety limiter.
-    pub const LIMITER: Self = Self { threshold_db: -3.0, knee_db: 6.0, ratio: 12.0, attack_sec: 0.002, release_sec: 0.08 };
+    pub const LIMITER: Self = Self {
+        threshold_db: -3.0,
+        knee_db: 6.0,
+        ratio: 12.0,
+        attack_sec: 0.002,
+        release_sec: 0.08,
+    };
 }
 
 fn db_to_lin(db: f64) -> f64 {
@@ -39,9 +45,9 @@ pub struct Curve {
 
 impl Curve {
     pub fn new(s: &CompressorSettings) -> Self {
-        let threshold_db = s.threshold_db as f64;
-        let knee_db = (s.knee_db as f64).max(0.0);
-        let slope = 1.0 / (s.ratio as f64).max(1.0);
+        let threshold_db = f64::from(s.threshold_db);
+        let knee_db = f64::from(s.knee_db).max(0.0);
+        let slope = 1.0 / f64::from(s.ratio).max(1.0);
         let mut c = Self {
             linear_threshold: db_to_lin(threshold_db),
             knee_threshold_db: threshold_db + knee_db,
@@ -67,10 +73,13 @@ impl Curve {
         if x < self.linear_threshold {
             return 1.0;
         }
-        let x2 = x * 1.001;
-        let (x_db, x2_db) = (lin_to_db(x), lin_to_db(x2));
-        let (y_db, y2_db) = (lin_to_db(self.knee_curve(x)), lin_to_db(self.knee_curve(x2)));
-        (y2_db - y_db) / (x2_db - x_db)
+        let x_next = x * 1.001;
+        let (in_db, in_next_db) = (lin_to_db(x), lin_to_db(x_next));
+        let (out_db, out_next_db) = (
+            lin_to_db(self.knee_curve(x)),
+            lin_to_db(self.knee_curve(x_next)),
+        );
+        (out_next_db - out_db) / (in_next_db - in_db)
     }
 
     /// The knee sharpness whose slope at the end of the knee is `1 / ratio` (Chromium `KAtSlope`).
@@ -94,7 +103,9 @@ impl Curve {
         if lin_to_db(x) < self.knee_threshold_db {
             self.knee_curve(x)
         } else {
-            db_to_lin(self.y_knee_threshold_db + self.slope * (lin_to_db(x) - self.knee_threshold_db))
+            db_to_lin(
+                self.y_knee_threshold_db + self.slope * (lin_to_db(x) - self.knee_threshold_db),
+            )
         }
     }
 
@@ -149,9 +160,13 @@ impl Compressor {
 
     #[inline]
     fn gain_for(&mut self, level: f32) -> f32 {
-        let coef = if level > self.env { self.attack_coef } else { self.release_coef };
+        let coef = if level > self.env {
+            self.attack_coef
+        } else {
+            self.release_coef
+        };
         self.env = level + coef * (self.env - level);
-        self.curve.gain(self.env as f64) as f32 * self.makeup
+        self.curve.gain(f64::from(self.env)) as f32 * self.makeup
     }
 }
 
@@ -177,9 +192,16 @@ mod tests {
     fn curve_is_linear_below_threshold_and_follows_the_ratio_above_the_knee() {
         let c = Curve::new(&LIM);
         assert_eq!(c.gain(db_to_lin(-20.0)), 1.0);
-        assert_eq!(c.gain(db_to_lin(-3.0)), 1.0, "Chromium's knee starts at the threshold");
+        assert_eq!(
+            c.gain(db_to_lin(-3.0)),
+            1.0,
+            "Chromium's knee starts at the threshold"
+        );
         // Past threshold + knee each extra dB in adds 1/ratio dB out.
-        let (a, b) = (lin_to_db(c.saturate(db_to_lin(6.0))), lin_to_db(c.saturate(db_to_lin(18.0))));
+        let (a, b) = (
+            lin_to_db(c.saturate(db_to_lin(6.0))),
+            lin_to_db(c.saturate(db_to_lin(18.0))),
+        );
         assert!(((b - a) - 12.0 / 12.0).abs() < 1e-3, "{a} -> {b}");
     }
 
@@ -187,7 +209,11 @@ mod tests {
     fn knee_meets_the_ratio_slope_smoothly() {
         let c = Curve::new(&LIM);
         let x = db_to_lin(c.knee_threshold_db);
-        assert!((c.slope_at(x) - 1.0 / 12.0).abs() < 0.01, "slope {}", c.slope_at(x));
+        assert!(
+            (c.slope_at(x) - 1.0 / 12.0).abs() < 0.01,
+            "slope {}",
+            c.slope_at(x)
+        );
     }
 
     #[test]
@@ -195,7 +221,12 @@ mod tests {
         // 0 dBFS sits half-way into Chromium's knee, so it is reduced well under 2.75 dB.
         let db = lin_to_db(Curve::new(&LIM).makeup_gain());
         assert!(db > 0.1 && db < 1.0, "makeup {db} dB");
-        let none = CompressorSettings { threshold_db: 0.0, knee_db: 0.0, ratio: 1.0, ..LIM };
+        let none = CompressorSettings {
+            threshold_db: 0.0,
+            knee_db: 0.0,
+            ratio: 1.0,
+            ..LIM
+        };
         assert!((Curve::new(&none).makeup_gain() - 1.0).abs() < 1e-3);
     }
 
@@ -215,7 +246,10 @@ mod tests {
         let mut c = Compressor::new(48_000.0, LIM);
         let peak = sine_peak_after(&mut c, 2.0);
         assert!(peak < 2.0 * 0.6, "well below the input, peak {peak}");
-        assert!((peak - expected).abs() < 0.15 * expected, "peak {peak} vs curve {expected}");
+        assert!(
+            (peak - expected).abs() < 0.15 * expected,
+            "peak {peak} vs curve {expected}"
+        );
     }
 
     #[test]
@@ -225,6 +259,9 @@ mod tests {
         for _ in 0..4800 {
             last = c.process_stereo(2.0, 0.1);
         }
-        assert!((last.0 / 2.0 - last.1 / 0.1).abs() < 1e-4, "same gain on both channels");
+        assert!(
+            (last.0 / 2.0 - last.1 / 0.1).abs() < 1e-4,
+            "same gain on both channels"
+        );
     }
 }

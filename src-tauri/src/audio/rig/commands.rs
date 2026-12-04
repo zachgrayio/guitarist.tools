@@ -30,11 +30,14 @@ pub async fn live_rig_start(
 
 #[tauri::command]
 pub async fn live_rig_stop(engine: State<'_, Arc<LiveRigEngine>>) -> Result<(), String> {
-    blocking(&engine, "stop", |e| e.stop()).await
+    blocking(&engine, "stop", LiveRigEngine::stop).await
 }
 
 #[tauri::command]
-pub fn live_rig_set_params(engine: State<'_, Arc<LiveRigEngine>>, params: RigParams) -> Result<(), String> {
+pub fn live_rig_set_params(
+    engine: State<'_, Arc<LiveRigEngine>>,
+    params: RigParams,
+) -> Result<(), String> {
     engine.set_params(params)
 }
 

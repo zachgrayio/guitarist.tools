@@ -4,13 +4,12 @@
 
 use std::io::Cursor;
 
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{CodecParameters, audio::AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 
 /// Encodes interleaved signed 16-bit PCM samples into a canonical RIFF WAV byte buffer.
 pub fn encode_pcm16_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
@@ -49,7 +48,7 @@ pub fn decode_audio_bytes_to_wav(
     }
 
     let cursor = Cursor::new(input_bytes);
-    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+    let mss = MediaSourceStream::new(Box::new(cursor), MediaSourceStreamOptions::default());
 
     let mut hint = Hint::new();
     if let Some(ext) = extension_hint {
@@ -59,41 +58,42 @@ pub fn decode_audio_bytes_to_wav(
         }
     }
 
-    let probed = symphonia::default::get_probe()
-        .format(
+    let mut format = symphonia::default::get_probe()
+        .probe(
             &hint,
             mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .map_err(|e| format!("Unsupported or unreadable audio container: {e}"))?;
 
-    let mut format = probed.format;
-    let track = format
+    let (track_id, audio_params) = format
         .tracks()
         .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .find_map(|t| match t.codec_params.as_ref() {
+            Some(CodecParameters::Audio(params)) => Some((t.id, params.clone())),
+            _ => None,
+        })
         .ok_or_else(|| "No decodable audio track found in file.".to_string())?;
 
-    let track_id = track.id;
     let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
         .map_err(|e| format!("Unsupported audio codec: {e}"))?;
 
-    let mut sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
-    let mut channels = track
-        .codec_params
+    let mut sample_rate = audio_params.sample_rate.unwrap_or(44_100);
+    let mut channels = audio_params
         .channels
-        .map(|c| c.count() as u16)
-        .unwrap_or(2)
+        .as_ref()
+        .map_or(2, |c| u16::try_from(c.count()).unwrap_or(2))
         .clamp(1, 2);
 
     let mut pcm_out: Vec<i16> = Vec::new();
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut interleaved: Vec<f32> = Vec::new();
 
     loop {
         let packet = match format.next_packet() {
-            Ok(pkt) => pkt,
+            Ok(Some(pkt)) => pkt,
+            Ok(None) => break,
             Err(SymphoniaError::IoError(err))
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
@@ -111,11 +111,11 @@ pub fn decode_audio_bytes_to_wav(
             }
         };
 
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
 
-        let decoded = match decoder.decode(&packet) {
+        let audio_buf = match decoder.decode(&packet) {
             Ok(buf) => buf,
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(SymphoniaError::IoError(_)) => break,
@@ -127,18 +127,14 @@ pub fn decode_audio_bytes_to_wav(
             }
         };
 
-        let spec = *decoded.spec();
-        sample_rate = spec.rate;
-        let src_channels = spec.channels.count().max(1);
+        let spec = audio_buf.spec();
+        sample_rate = spec.rate();
+        let src_channels = spec.channels().count().max(1);
         channels = if src_channels == 1 { 1 } else { 2 };
 
-        let duration = decoded.capacity() as u64;
-        let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(duration, spec));
-        if buf.capacity() < decoded.frames() * src_channels {
-            *buf = SampleBuffer::<f32>::new(duration, spec);
-        }
-        buf.copy_interleaved_ref(decoded);
-        append_downmixed_pcm16(buf.samples(), src_channels, &mut pcm_out);
+        interleaved.clear();
+        audio_buf.copy_to_vec_interleaved::<f32>(&mut interleaved);
+        append_downmixed_pcm16(&interleaved, src_channels, &mut pcm_out);
     }
 
     if pcm_out.is_empty() {

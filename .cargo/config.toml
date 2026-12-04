@@ -1,0 +1,29 @@
+# Portable, SIMD-capable CPU baselines for cross-platform builds (macOS, Windows, Linux).
+#
+# Avoid hardcoding `target-cpu=native` here: release binaries built on CI runners (e.g. AVX-512)
+# would SIGILL on older user CPUs. For local-only machine-specific builds, set
+# `GUITARIST_NATIVE_CPU=1` (handled by `scripts/run-tauri.mjs` / `scripts/install-app.mjs`)
+# or `RUSTFLAGS="-C target-cpu=native"`.
+
+[target.aarch64-apple-darwin]
+# Every Apple Silicon Mac is M1 or newer (NEON, LSE atomics, FP16, dotprod).
+rustflags = ["-C", "target-cpu=apple-m1"]
+
+[target.x86_64-apple-darwin]
+# SSE4.2 / SSSE3 / POPCNT: safe across every Intel Mac supporting macOS 12+.
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+[target.x86_64-pc-windows-msvc]
+# SSE4.2 / SSSE3 / POPCNT: safe across all Windows 10/11 x64 machines.
+# Note: `rustfft` / `realfft` also perform runtime AVX/AVX2/FMA dispatch.
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+[target.x86_64-unknown-linux-gnu]
+# SSE4.2 / SSSE3 / POPCNT: safe across modern Linux x64 machines.
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+neon"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+neon"]

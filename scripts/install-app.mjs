@@ -29,6 +29,7 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withCargoEnv } from './cargo-env.mjs';
 
 // Critical safety guard: npm invokes a script named "install" automatically during
 // `npm install` / `npm ci`. Only execute when explicitly invoked via `npm run install`
@@ -45,6 +46,7 @@ const BUNDLE_DIR = resolve(ROOT_DIR, 'src-tauri/target/release/bundle');
 function parseArgs(argv) {
   let skipBuild = false;
   let skipSidecars = false;
+  let nativeCpu = false;
   let openAfter = false;
   let dryRun = false;
   let help = false;
@@ -52,13 +54,14 @@ function parseArgs(argv) {
   for (const arg of argv) {
     if (arg === '--skip-build') skipBuild = true;
     else if (arg === '--skip-sidecars') skipSidecars = true;
+    else if (arg === '--native-cpu') nativeCpu = true;
     else if (arg === '--open' || arg === '--launch') openAfter = true;
     else if (arg === '--dry-run' || arg === '-n') dryRun = true;
     else if (arg === '--help' || arg === '-h') help = true;
     else throw new Error(`Unknown flag: ${arg}. Run with --help for usage.`);
   }
 
-  return { skipBuild, skipSidecars, openAfter, dryRun, help };
+  return { skipBuild, skipSidecars, nativeCpu, openAfter, dryRun, help };
 }
 
 function printHelp() {
@@ -75,6 +78,7 @@ Usage:
 Options:
   --skip-build     Install an already-built release bundle without running tauri build
   --skip-sidecars  Skip staging bundled ffmpeg/ffprobe sidecars
+  --native-cpu     Optimize the local Rust build for this machine's CPU (-C target-cpu=native)
   --open           Launch the installed app after installation completes
   --dry-run, -n    Preview every step without building or modifying installed files
   --help, -h       Show this help message
@@ -82,17 +86,7 @@ Options:
   );
 }
 
-function withCargoEnv() {
-  const cargoBin = resolve(homedir(), '.cargo/bin');
-  const sep = process.platform === 'win32' ? ';' : ':';
-  const currentPath = process.env.PATH ?? '';
-  return {
-    ...process.env,
-    PATH: currentPath.includes(cargoBin) ? currentPath : `${cargoBin}${sep}${currentPath}`,
-  };
-}
-
-function runCmd(cmd, args, { dryRun = false, allowFail = false } = {}) {
+function runCmd(cmd, args, { dryRun = false, allowFail = false, extraEnv = {} } = {}) {
   const rendered = [cmd, ...args.map((a) => (a.includes(' ') ? `"${a}"` : a))].join(' ');
   if (dryRun) {
     console.log(`  [dry-run] $ ${rendered}`);
@@ -102,7 +96,7 @@ function runCmd(cmd, args, { dryRun = false, allowFail = false } = {}) {
   try {
     execFileSync(cmd, args, {
       cwd: ROOT_DIR,
-      env: withCargoEnv(),
+      env: withCargoEnv(extraEnv),
       stdio: 'inherit',
       shell: process.platform === 'win32',
     });
@@ -130,20 +124,14 @@ function readTauriConfig() {
   return JSON.parse(raw);
 }
 
-function runTauriBuild(bundles, dryRun, skipSidecars = false) {
+function runTauriBuild(bundles, dryRun, skipSidecars = false, nativeCpu = false) {
   if (!skipSidecars) {
     console.log('\n0. Staging bundled standalone sidecars (FFmpeg, FFprobe)...');
     runCmd('node', ['scripts/fetch-sidecars.mjs'], { dryRun });
   }
   console.log(`\n1. Building native Tauri release bundle (${bundles}) for ${process.platform}...`);
-  if (
-    process.platform === 'linux' &&
-    bundles.split(',').some((bundle) => bundle.trim() === 'appimage')
-  ) {
-    process.env.GUITARIST_LINUX_APPIMAGE_BUILD = '1';
-  }
-  const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-  runCmd(npxBin, ['tauri', 'build', '--bundles', bundles], { dryRun });
+  const extraEnv = nativeCpu ? { GUITARIST_NATIVE_CPU: '1' } : {};
+  runCmd('node', ['scripts/run-tauri.mjs', 'build', '--bundles', bundles], { dryRun, extraEnv });
 }
 
 function installMacOS(tauriConf, opts) {
@@ -152,7 +140,7 @@ function installMacOS(tauriConf, opts) {
   const sourceApp = resolve(BUNDLE_DIR, 'macos', appName);
 
   if (!opts.skipBuild) {
-    runTauriBuild('app', opts.dryRun, opts.skipSidecars);
+    runTauriBuild('app', opts.dryRun, opts.skipSidecars, opts.nativeCpu);
   }
 
   if (!opts.dryRun && !existsSync(sourceApp)) {
@@ -211,7 +199,7 @@ function installMacOS(tauriConf, opts) {
 function installWindows(tauriConf, opts) {
   const productName = tauriConf.productName || 'Guitarist Tools';
   if (!opts.skipBuild) {
-    runTauriBuild('nsis', opts.dryRun, opts.skipSidecars);
+    runTauriBuild('nsis', opts.dryRun, opts.skipSidecars, opts.nativeCpu);
   }
 
   const nsisInstaller = findNewestByExtension(resolve(BUNDLE_DIR, 'nsis'), '.exe');
@@ -241,7 +229,7 @@ function installWindows(tauriConf, opts) {
 function installLinux(tauriConf, opts) {
   const productName = tauriConf.productName || 'Guitarist Tools';
   if (!opts.skipBuild) {
-    runTauriBuild('appimage', opts.dryRun, opts.skipSidecars);
+    runTauriBuild('appimage', opts.dryRun, opts.skipSidecars, opts.nativeCpu);
   }
 
   const appImage = findNewestByExtension(resolve(BUNDLE_DIR, 'appimage'), '.AppImage');

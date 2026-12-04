@@ -5,7 +5,7 @@
 
 use std::f64::consts::PI;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BiquadKind {
     Lowpass,
     Highpass,
@@ -31,7 +31,17 @@ pub struct Biquad {
 impl Biquad {
     /// A pass-through filter (unity, no state).
     pub const fn identity() -> Self {
-        Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0 }
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
     }
 
     pub fn new(kind: BiquadKind, sample_rate: f64, freq: f64, q: f64, gain_db: f64) -> Self {
@@ -47,17 +57,31 @@ impl Biquad {
                 let (b0, b1) = if kind == BiquadKind::Lowpass {
                     ((1.0 - cos) / 2.0, 1.0 - cos)
                 } else {
-                    ((1.0 + cos) / 2.0, -(1.0 + cos))
+                    (f64::midpoint(1.0, cos), -(1.0 + cos))
                 };
                 (b0, b1, b0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha)
             }
             BiquadKind::Allpass => {
                 let alpha = sin / (2.0 * q.max(1e-4));
-                (1.0 - alpha, -2.0 * cos, 1.0 + alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha)
+                (
+                    1.0 - alpha,
+                    -2.0 * cos,
+                    1.0 + alpha,
+                    1.0 + alpha,
+                    -2.0 * cos,
+                    1.0 - alpha,
+                )
             }
             BiquadKind::Peaking => {
                 let alpha = sin / (2.0 * q.max(1e-4));
-                (1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a)
+                (
+                    1.0 + alpha * a,
+                    -2.0 * cos,
+                    1.0 - alpha * a,
+                    1.0 + alpha / a,
+                    -2.0 * cos,
+                    1.0 - alpha / a,
+                )
             }
             BiquadKind::Lowshelf | BiquadKind::Highshelf => {
                 // S = 1  =>  alpha = sin/2 * sqrt(2)
@@ -99,7 +123,7 @@ impl Biquad {
     }
 
     /// Swaps in new coefficients while keeping the filter state, so parameter changes don't click.
-    pub fn retune(&mut self, other: Biquad) {
+    pub const fn retune(&mut self, other: Self) {
         self.b0 = other.b0;
         self.b1 = other.b1;
         self.b2 = other.b2;
@@ -111,7 +135,9 @@ impl Biquad {
     /// every sample (the phaser), where transposed form II's state no longer fits the new filter.
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
-        let mut y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1 - self.a2 * self.y2;
+        let mut y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
         // Flush denormals that build up in long silent tails.
         if y.abs() < 1e-20 {
             y = 0.0;
@@ -129,8 +155,13 @@ impl Biquad {
         let w = 2.0 * PI * freq / sample_rate;
         let (s1, c1) = w.sin_cos();
         let (s2, c2) = (2.0 * w).sin_cos();
-        let (b0, b1, b2, a1, a2) =
-            (self.b0 as f64, self.b1 as f64, self.b2 as f64, self.a1 as f64, self.a2 as f64);
+        let (b0, b1, b2, a1, a2) = (
+            f64::from(self.b0),
+            f64::from(self.b1),
+            f64::from(self.b2),
+            f64::from(self.a1),
+            f64::from(self.a2),
+        );
         let num_re = b0 + b1 * c1 + b2 * c2;
         let num_im = -(b1 * s1 + b2 * s2);
         let den_re = 1.0 + a1 * c1 + a2 * c2;
@@ -179,7 +210,10 @@ mod tests {
         // Q = 0.71 dB (what the cab chain passes) → linear 1.085 → about +0.71 dB at fc.
         let cab_lp = Biquad::new(BiquadKind::Lowpass, SR, 8600.0, 0.71, 0.0);
         assert!((db(cab_lp.magnitude_at(SR, 8600.0)) - 0.71).abs() < 0.05);
-        assert!((db(cab_lp.magnitude_at(SR, 50.0))).abs() < 0.01, "unity in the passband");
+        assert!(
+            (db(cab_lp.magnitude_at(SR, 50.0))).abs() < 0.01,
+            "unity in the passband"
+        );
     }
 
     #[test]

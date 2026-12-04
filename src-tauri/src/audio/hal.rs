@@ -1,7 +1,7 @@
 use serde::Serialize;
 
 /// Returns the active OS native audio driver name (CoreAudio / WASAPI / ALSA).
-pub fn native_driver_name() -> &'static str {
+pub const fn native_driver_name() -> &'static str {
     #[cfg(target_os = "macos")]
     {
         "CoreAudio"
@@ -43,15 +43,15 @@ pub struct HalLatencyReport {
 #[cfg(target_os = "macos")]
 mod macos_hal {
     use coreaudio_sys::{
-        kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyDeviceNameCFString,
-        kAudioDevicePropertyLatency, kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertySafetyOffset,
-        kAudioDevicePropertyStreams, kAudioHardwarePropertyDevices,
-        kAudioObjectPropertyElementMaster, kAudioObjectPropertyScopeGlobal,
-        kAudioObjectPropertyScopeInput, kAudioObjectPropertyScopeOutput,
-        kAudioObjectSystemObject, kAudioStreamPropertyLatency, AudioDeviceID,
-        AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
-        AudioObjectPropertyAddress, AudioObjectPropertyScope, CFStringGetCString,
-        CFStringRef, CFRelease, kCFStringEncodingUTF8,
+        AudioDeviceID, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
+        AudioObjectPropertyAddress, AudioObjectPropertyScope, CFRelease, CFStringGetCString,
+        CFStringRef, kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyDeviceNameCFString,
+        kAudioDevicePropertyLatency, kAudioDevicePropertyNominalSampleRate,
+        kAudioDevicePropertySafetyOffset, kAudioDevicePropertyStreams,
+        kAudioHardwarePropertyDevices, kAudioObjectPropertyElementMaster,
+        kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyScopeInput,
+        kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject, kAudioStreamPropertyLatency,
+        kCFStringEncodingUTF8,
     };
     use std::ffi::CStr;
     use std::mem::size_of;
@@ -69,21 +69,18 @@ mod macos_hal {
         };
         let mut val: u32 = 0;
         let mut size = size_of::<u32>() as u32;
+        // SAFETY: `addr`, `size`, and `val` are valid stack-allocated CoreAudio property descriptors/outputs.
         let status = unsafe {
             AudioObjectGetPropertyData(
                 object_id,
-                &addr,
+                &raw const addr,
                 0,
                 null(),
-                &mut size,
-                &mut val as *mut u32 as *mut _,
+                &raw mut size,
+                (&raw mut val).cast(),
             )
         };
-        if status == 0 {
-            val
-        } else {
-            0
-        }
+        if status == 0 { val } else { 0 }
     }
 
     fn get_device_name(device_id: AudioDeviceID) -> Option<String> {
@@ -94,27 +91,32 @@ mod macos_hal {
         };
         let mut cf_str: CFStringRef = std::ptr::null();
         let mut size = size_of::<CFStringRef>() as u32;
+        // SAFETY: `addr`, `size`, and `cf_str` are valid stack-allocated CoreAudio property descriptors/outputs.
         let status = unsafe {
             AudioObjectGetPropertyData(
                 device_id,
-                &addr,
+                &raw const addr,
                 0,
                 null(),
-                &mut size,
-                &mut cf_str as *mut CFStringRef as *mut _,
+                &raw mut size,
+                (&raw mut cf_str).cast(),
             )
         };
         if status != 0 || cf_str.is_null() {
             return None;
         }
         let mut buf = [0i8; 256];
-        let ok = unsafe { CFStringGetCString(cf_str, buf.as_mut_ptr(), 256, kCFStringEncodingUTF8) };
-        unsafe { CFRelease(cf_str as *const _) };
+        // SAFETY: `cf_str` is non-null and `buf` is a 256-byte writable buffer.
+        let ok =
+            unsafe { CFStringGetCString(cf_str, buf.as_mut_ptr(), 256, kCFStringEncodingUTF8) };
+        // SAFETY: CoreAudio returned an owned CFStringRef that must be released once.
+        unsafe { CFRelease(cf_str.cast()) };
         if ok == 0 {
             return None;
         }
+        // SAFETY: `CFStringGetCString` succeeded and null-terminated `buf`.
         let cstr = unsafe { CStr::from_ptr(buf.as_ptr()) };
-        cstr.to_str().ok().map(|s| s.to_string())
+        cstr.to_str().ok().map(ToString::to_string)
     }
 
     /// The rate the device is currently clocked at (what Audio MIDI Setup / Focusrite Control show).
@@ -127,8 +129,16 @@ mod macos_hal {
         };
         let mut rate: f64 = 0.0;
         let mut size = size_of::<f64>() as u32;
+        // SAFETY: `addr`, `size`, and `rate` are valid stack-allocated CoreAudio descriptors/outputs.
         let status = unsafe {
-            AudioObjectGetPropertyData(device_id, &addr, 0, null(), &mut size, &mut rate as *mut f64 as *mut _)
+            AudioObjectGetPropertyData(
+                device_id,
+                &raw const addr,
+                0,
+                null(),
+                &raw mut size,
+                (&raw mut rate).cast(),
+            )
         };
         (status == 0 && rate > 0.0).then_some(rate)
     }
@@ -140,22 +150,30 @@ mod macos_hal {
             mElement: kAudioObjectPropertyElementMaster,
         };
         let mut size: u32 = 0;
+        // SAFETY: `addr` and `size` are valid stack-allocated CoreAudio descriptors/outputs.
         let status = unsafe {
-            AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, null(), &mut size)
+            AudioObjectGetPropertyDataSize(
+                kAudioObjectSystemObject,
+                &raw const addr,
+                0,
+                null(),
+                &raw mut size,
+            )
         };
         if status != 0 || size == 0 {
             return None;
         }
         let count = (size as usize) / size_of::<AudioDeviceID>();
         let mut devices = vec![0u32; count];
+        // SAFETY: `devices` has capacity for `size` bytes as queried above.
         let status = unsafe {
             AudioObjectGetPropertyData(
                 kAudioObjectSystemObject,
-                &addr,
+                &raw const addr,
                 0,
                 null(),
-                &mut size,
-                devices.as_mut_ptr() as *mut _,
+                &raw mut size,
+                devices.as_mut_ptr().cast(),
             )
         };
         if status != 0 {
@@ -173,20 +191,24 @@ mod macos_hal {
             mElement: kAudioObjectPropertyElementMaster,
         };
         let mut size: u32 = 0;
-        let status = unsafe { AudioObjectGetPropertyDataSize(device_id, &addr, 0, null(), &mut size) };
+        // SAFETY: `addr` and `size` are valid stack-allocated CoreAudio descriptors/outputs.
+        let status = unsafe {
+            AudioObjectGetPropertyDataSize(device_id, &raw const addr, 0, null(), &raw mut size)
+        };
         if status != 0 || size < size_of::<AudioObjectID>() as u32 {
             return 0;
         }
         let count = (size as usize) / size_of::<AudioObjectID>();
         let mut streams = vec![0u32; count];
+        // SAFETY: `streams` has capacity for `size` bytes as queried above.
         let status = unsafe {
             AudioObjectGetPropertyData(
                 device_id,
-                &addr,
+                &raw const addr,
                 0,
                 null(),
-                &mut size,
-                streams.as_mut_ptr() as *mut _,
+                &raw mut size,
+                streams.as_mut_ptr().cast(),
             )
         };
         if status != 0 || streams.is_empty() {
@@ -212,12 +234,18 @@ mod macos_hal {
         let dev_lat = get_u32_prop(dev_id, kAudioDevicePropertyLatency, scope);
         let stream_lat = get_first_stream_latency(dev_id, scope);
         let safety = get_u32_prop(dev_id, kAudioDevicePropertySafetyOffset, scope);
-        (if buffer > 0 { buffer } else { fallback_buffer }, dev_lat, stream_lat, safety)
+        (
+            if buffer > 0 { buffer } else { fallback_buffer },
+            dev_lat,
+            stream_lat,
+            safety,
+        )
     }
 }
 
 /// The device's current hardware sample rate, when the platform can report it (macOS).
 /// Opening a stream at any other rate makes CoreAudio re-clock the device for every app.
+#[allow(clippy::missing_const_for_fn)]
 pub fn device_nominal_sample_rate(device_name: &str) -> Option<u32> {
     #[cfg(target_os = "macos")]
     {
@@ -251,14 +279,14 @@ pub fn query_hal_latency(
     #[cfg(not(target_os = "macos"))]
     let (out_buf, out_dev, out_stream, out_safety) = (requested_buffer_frames, 0, 0, 0);
 
-    let sr = sample_rate.max(1) as f64;
+    let sr = f64::from(sample_rate.max(1));
     let buffer_frames = in_buf.max(out_buf).max(requested_buffer_frames);
-    let buffer_ms = round2((buffer_frames as f64 / sr) * 1000.0);
+    let buffer_ms = round2((f64::from(buffer_frames) / sr) * 1000.0);
 
     let in_total_frames = in_buf + in_dev + in_stream + in_safety;
     let out_total_frames = out_buf + out_dev + out_stream + out_safety;
-    let input_total_ms = round2((in_total_frames as f64 / sr) * 1000.0);
-    let output_total_ms = round2((out_total_frames as f64 / sr) * 1000.0);
+    let input_total_ms = round2((f64::from(in_total_frames) / sr) * 1000.0);
+    let output_total_ms = round2((f64::from(out_total_frames) / sr) * 1000.0);
     let round_trip_hardware_ms = round2(input_total_ms + output_total_ms);
 
     HalLatencyReport {

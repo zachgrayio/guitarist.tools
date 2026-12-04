@@ -4,15 +4,10 @@
  * on macOS, Windows, and Linux without relying on POSIX shell syntax.
  */
 import { spawnSync } from 'node:child_process';
-import { homedir } from 'node:os';
-import { delimiter, resolve } from 'node:path';
+import { resolve } from 'node:path';
+import { withCargoEnv } from './cargo-env.mjs';
 
-const cargoBin = resolve(homedir(), '.cargo', 'bin');
-const currentPath = process.env.PATH ?? '';
-const env = {
-  ...process.env,
-  PATH: currentPath.includes(cargoBin) ? currentPath : `${cargoBin}${delimiter}${currentPath}`,
-};
+const env = withCargoEnv();
 
 function requestedBundles(args) {
   for (let i = 0; i < args.length; i += 1) {
@@ -61,7 +56,7 @@ const tauriBin = resolve(
   process.platform === 'win32' ? 'tauri.cmd' : 'tauri',
 );
 
-const res = spawnSync(tauriBin, process.argv.slice(2), {
+const res = spawnSync(tauriBin, tauriArgs, {
   stdio: 'inherit',
   env,
   shell: process.platform === 'win32',

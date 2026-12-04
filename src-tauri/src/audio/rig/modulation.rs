@@ -13,7 +13,10 @@ pub struct Lfo {
 
 impl Lfo {
     pub fn new(sample_rate: f64, freq: f64) -> Self {
-        Self { phase: 0.0, step: freq / sample_rate }
+        Self {
+            phase: 0.0,
+            step: freq / sample_rate,
+        }
     }
 
     #[inline]
@@ -33,7 +36,10 @@ pub struct DelayLine {
 impl DelayLine {
     /// Allocates `max_sec` of buffer: call off the audio thread.
     pub fn new(sample_rate: f64, max_sec: f64) -> Self {
-        Self { buf: vec![0.0; (sample_rate * max_sec).ceil() as usize + 4], pos: 0 }
+        Self {
+            buf: vec![0.0; (sample_rate * max_sec).ceil() as usize + 4],
+            pos: 0,
+        }
     }
 
     #[inline]
@@ -132,7 +138,8 @@ const PHASER_Q: f64 = 1.6;
 impl Phaser {
     pub fn new(sample_rate: f64, speed: f64, depth: f64) -> Self {
         Self {
-            stages: PHASER_BASES.map(|f| Biquad::new(BiquadKind::Allpass, sample_rate, f, PHASER_Q, 0.0)),
+            stages: PHASER_BASES
+                .map(|f| Biquad::new(BiquadKind::Allpass, sample_rate, f, PHASER_Q, 0.0)),
             lfo: Lfo::new(sample_rate, 0.18 + speed * 5.2),
             sr: sample_rate,
             swing_hz: 260.0 + depth * 1100.0,
@@ -142,7 +149,7 @@ impl Phaser {
 
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
-        let m = self.lfo.next() as f64 * self.swing_hz;
+        let m = f64::from(self.lfo.next()) * self.swing_hz;
         let mut y = x;
         for (stage, base) in self.stages.iter_mut().zip(PHASER_BASES) {
             let f = base + m;
@@ -168,7 +175,11 @@ pub struct Tremolo {
 
 impl Tremolo {
     pub fn new(sample_rate: f64, rate: f64, depth: f64) -> Self {
-        Self { lfo: Lfo::new(sample_rate, 1.2 + rate * 9.5), base: (1.0 - depth * 0.42) as f32, swing: (depth * 0.42) as f32 }
+        Self {
+            lfo: Lfo::new(sample_rate, 1.2 + rate * 9.5),
+            base: (1.0 - depth * 0.42) as f32,
+            swing: (depth * 0.42) as f32,
+        }
     }
 
     #[inline]
@@ -213,19 +224,34 @@ mod tests {
             *y = fd.process(if i == 0 { 1.0 } else { 0.0 });
         }
         assert_eq!(out[0], 1.0, "dry passes untouched");
-        let peak_near = |center: usize| out[center - 50..center + 200].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        let peak_near = |center: usize| {
+            out[center - 50..center + 200]
+                .iter()
+                .fold(0.0f32, |m, s| m.max(s.abs()))
+        };
         let (first, second) = (peak_near(4800), peak_near(9600));
         assert!(first > 0.05, "first echo {first}");
-        assert!(second < first * 0.7 && second > 0.0, "second echo {second} vs {first}");
-        assert!(out[1000..4700].iter().all(|s| s.abs() < 1e-6), "nothing before the first echo");
+        assert!(
+            second < first * 0.7 && second > 0.0,
+            "second echo {second} vs {first}"
+        );
+        assert!(
+            out[1000..4700].iter().all(|s| s.abs() < 1e-6),
+            "nothing before the first echo"
+        );
     }
 
     #[test]
     fn tremolo_swings_between_its_limits() {
         let mut t = Tremolo::new(SR, 0.5, 1.0);
         let gains: Vec<f32> = (0..48_000).map(|_| t.process(1.0)).collect();
-        let (lo, hi) = gains.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &g| (lo.min(g), hi.max(g)));
-        assert!((hi - 1.0).abs() < 1e-3 && (lo - 0.16).abs() < 1e-3, "{lo}..{hi}");
+        let (lo, hi) = gains
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(lo, hi), &g| (lo.min(g), hi.max(g)));
+        assert!(
+            (hi - 1.0).abs() < 1e-3 && (lo - 0.16).abs() < 1e-3,
+            "{lo}..{hi}"
+        );
     }
 
     #[test]
@@ -233,7 +259,7 @@ mod tests {
         let mut c = Chorus::new(SR, 1.5, 0.004, 0.6);
         for i in 0..96_000 {
             let y = c.process(0.5 * (i as f32 * 0.03).sin());
-            assert!(y.is_finite() && y.abs() <= 0.5 * (1.0 - 0.27 + 0.48) + 1e-3);
+            assert!(y.is_finite() && y.abs() <= f32::midpoint(1.0 - 0.27, 0.48) + 1e-3);
         }
     }
 

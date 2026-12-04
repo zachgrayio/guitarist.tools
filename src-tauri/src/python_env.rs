@@ -1,6 +1,6 @@
 //! Environment hygiene for app-managed Python runtimes.
 //!
-//! Linux AppImages export `PYTHONHOME`, `PYTHONPATH`, and an `LD_LIBRARY_PATH`
+//! Linux `AppImages` export `PYTHONHOME`, `PYTHONPATH`, and an `LD_LIBRARY_PATH`
 //! that points at the AppImage's own bundled libraries. Those values must not
 //! leak into the standalone Python/venv that Guitarist Tools provisions for the
 //! extraction engine: Python would look for its standard library inside the
@@ -47,9 +47,7 @@ pub fn sanitize(cmd: &mut Command) {
         let fallback_dir = app_dir.join(APPIMAGE_RUNTIME_LIBS_SUBDIR);
         let fallback = fallback_dir.is_dir().then_some(fallback_dir.as_path());
         let library_path = std::env::var_os("LD_LIBRARY_PATH");
-        let library_path = library_path
-            .as_deref()
-            .map(|value| value.to_string_lossy());
+        let library_path = library_path.as_deref().map(|value| value.to_string_lossy());
         let filtered = sanitize_library_path(app_dir, library_path.as_deref(), fallback);
         match filtered {
             Some(filtered) => {
@@ -263,7 +261,9 @@ mod tests {
 
             assert_eq!(
                 sanitize_library_path(app_dir, Some(value), Some(Path::new(FALLBACK))).as_deref(),
-                Some("/nix/store/gcc/lib:/usr/lib:/tmp/.mount_Guitarist/usr/lib/guitarist-runtime-libs")
+                Some(
+                    "/nix/store/gcc/lib:/usr/lib:/tmp/.mount_Guitarist/usr/lib/guitarist-runtime-libs"
+                )
             );
         }
 

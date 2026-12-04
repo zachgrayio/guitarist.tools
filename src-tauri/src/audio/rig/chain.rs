@@ -12,15 +12,19 @@
 
 use serde::Deserialize;
 
+use super::compressor::{Compressor, CompressorSettings};
 use super::convolver::Convolver;
 use super::filters::{Biquad, BiquadKind, DcBlocker};
 use super::pedals::PedalChain;
-use super::compressor::{Compressor, CompressorSettings};
 use super::resampler::RateBridge;
 
 /// Mirrors `NamConfig` plus the live trim and volume. Sent from the UI whenever the rig changes.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "IPC DTO mirrors independent frontend NamConfig enable toggles"
+)]
 pub struct RigParams {
     pub trim_db: f32,
     pub nam_enabled: bool,
@@ -68,23 +72,30 @@ impl LoadedModel {
     /// Parses and builds a model for a stream at `device_rate`. Allocates and can take a while:
     /// call off the audio thread.
     pub fn from_json(json: &str, device_rate: f64) -> Result<Self, String> {
-        let file = nam_rs::NamModel::from_json_str(json).map_err(|e| format!("Not a valid .nam file: {e}"))?;
-        let mut model = nam_rs::Model::from_nam(&file).map_err(|e| format!("Unsupported .nam model: {e}"))?;
+        let file = nam_rs::NamModel::from_json_str(json)
+            .map_err(|e| format!("Not a valid .nam file: {e}"))?;
+        let mut model =
+            nam_rs::Model::from_nam(&file).map_err(|e| format!("Unsupported .nam model: {e}"))?;
         // A2 slimmable captures hold several sizes; run the full-quality one.
         if let Some(slim) = model.as_slimmable_mut() {
             let last = slim.len().saturating_sub(1);
             slim.select_and_reset(last);
         }
         let model_rate = model.expected_sample_rate();
-        let bridge = ((model_rate - device_rate).abs() > 1.0).then(|| RateBridge::new(device_rate, model_rate, MAX_BLOCK));
-        Ok(Self { loudness_gain: loudness_gain(model.loudness()), model, bridge })
+        let bridge = ((model_rate - device_rate).abs() > 1.0)
+            .then(|| RateBridge::new(device_rate, model_rate, MAX_BLOCK));
+        Ok(Self {
+            loudness_gain: loudness_gain(model.loudness()),
+            model,
+            bridge,
+        })
     }
 
     pub fn expected_sample_rate(&self) -> f64 {
         self.model.expected_sample_rate()
     }
 
-    pub fn is_resampled(&self) -> bool {
+    pub const fn is_resampled(&self) -> bool {
         self.bridge.is_some()
     }
 }
@@ -152,7 +163,7 @@ pub struct RigChain {
 
 impl RigChain {
     pub fn new(sample_rate: f32) -> Self {
-        let sr = sample_rate as f64;
+        let sr = f64::from(sample_rate);
         let mut chain = Self {
             sample_rate,
             params: RigParams::default(),
@@ -196,15 +207,37 @@ impl RigChain {
     }
 
     pub fn set_params(&mut self, p: RigParams) {
-        let sr = self.sample_rate as f64;
+        let sr = f64::from(self.sample_rate);
         self.trim = db_to_gain(p.trim_db.clamp(-12.0, 12.0));
         self.input_gain = db_to_gain(p.input_db.clamp(-24.0, 24.0));
         self.output_gain = db_to_gain(p.output_db.clamp(-24.0, 24.0));
-        self.gate_threshold = if p.gate_threshold_db <= -79.0 { 0.0 } else { db_to_gain(p.gate_threshold_db) };
-        let eq_db = |v: f32, range: f64| ((v as f64 - 50.0) / 50.0) * range;
-        self.eq[0].retune(Biquad::new(BiquadKind::Lowshelf, sr, 135.0, 1.0, eq_db(p.bass, 9.0)));
-        self.eq[1].retune(Biquad::new(BiquadKind::Peaking, sr, 820.0, 1.05, eq_db(p.mid, 10.0)));
-        self.eq[2].retune(Biquad::new(BiquadKind::Highshelf, sr, 2600.0, 1.0, eq_db(p.treble, 9.0)));
+        self.gate_threshold = if p.gate_threshold_db <= -79.0 {
+            0.0
+        } else {
+            db_to_gain(p.gate_threshold_db)
+        };
+        let eq_db = |v: f32, range: f64| ((f64::from(v) - 50.0) / 50.0) * range;
+        self.eq[0].retune(Biquad::new(
+            BiquadKind::Lowshelf,
+            sr,
+            135.0,
+            1.0,
+            eq_db(p.bass, 9.0),
+        ));
+        self.eq[1].retune(Biquad::new(
+            BiquadKind::Peaking,
+            sr,
+            820.0,
+            1.05,
+            eq_db(p.mid, 10.0),
+        ));
+        self.eq[2].retune(Biquad::new(
+            BiquadKind::Highshelf,
+            sr,
+            2600.0,
+            1.0,
+            eq_db(p.treble, 9.0),
+        ));
         self.master = p.volume.clamp(0.0, 1.0) * 0.9;
         self.params = p;
     }
@@ -217,22 +250,22 @@ impl RigChain {
         std::mem::replace(&mut self.model, model)
     }
 
-    pub fn set_ir(&mut self, ir: Option<Box<Convolver>>) -> Option<Box<Convolver>> {
+    pub const fn set_ir(&mut self, ir: Option<Box<Convolver>>) -> Option<Box<Convolver>> {
         std::mem::replace(&mut self.ir, ir)
     }
 
     /// Queues a new pedal chain; it goes in at the bottom of a short output dip. Returns a queued
     /// chain it displaces, for the caller to drop off-thread.
-    pub fn set_pedals(&mut self, pedals: Box<PedalChain>) -> Option<Box<PedalChain>> {
+    pub const fn set_pedals(&mut self, pedals: Box<PedalChain>) -> Option<Box<PedalChain>> {
         self.pending_pedals.replace(pedals)
     }
 
     /// A chain swapped out during the last block, for the caller to drop off-thread.
-    pub fn take_retired_pedals(&mut self) -> Option<Box<PedalChain>> {
+    pub const fn take_retired_pedals(&mut self) -> Option<Box<PedalChain>> {
         self.retired_pedals.take()
     }
 
-    pub fn set_output_open(&mut self, open: bool) {
+    pub const fn set_output_open(&mut self, open: bool) {
         self.gate_target = if open { 1.0 } else { 0.0 };
     }
 
@@ -277,6 +310,10 @@ impl RigChain {
                     if self.retired_pedals.is_none() {
                         self.retired_pedals = Some(old);
                     } else {
+                        #[expect(
+                            clippy::mem_forget,
+                            reason = "Intentional leak on overflow to avoid deallocating on the real-time audio thread"
+                        )]
                         std::mem::forget(old);
                     }
                 }
@@ -322,7 +359,11 @@ impl RigChain {
             let mut s = x * self.input_gain;
             if thr > 0.0 {
                 let a = s.abs();
-                self.gate_env = if a > self.gate_env { 0.25 * a + 0.75 * self.gate_env } else { 0.996 * self.gate_env };
+                self.gate_env = if a > self.gate_env {
+                    0.25 * a + 0.75 * self.gate_env
+                } else {
+                    0.996 * self.gate_env
+                };
                 if self.gate_env < thr {
                     let r = self.gate_env / thr;
                     s *= r * r;
@@ -330,18 +371,35 @@ impl RigChain {
             }
             *dst = s;
         }
-        let LoadedModel { model, bridge, loudness_gain } = loaded.as_mut();
+        let LoadedModel {
+            model,
+            bridge,
+            loudness_gain,
+        } = loaded.as_mut();
         match bridge {
             Some(bridge) => bridge.process(scratch, |inner| model.process_buffer(inner)),
             None => model.process_buffer(scratch),
         }
         let loudness_gain = *loudness_gain;
-        let total = self.output_gain * if self.params.normalize { loudness_gain } else { 1.0 };
+        let total = self.output_gain
+            * if self.params.normalize {
+                loudness_gain
+            } else {
+                1.0
+            };
         for (out, &y) in io.iter_mut().zip(scratch.iter()) {
             let raw = y * total;
-            let clamped = if raw.is_finite() { raw.clamp(-2.5, 2.5) } else { 0.0 };
+            let clamped = if raw.is_finite() {
+                raw.clamp(-2.5, 2.5)
+            } else {
+                0.0
+            };
             let blocked = self.dc.process(clamped);
-            let fade = if self.fade_pos < self.fade_len { self.fade_pos as f32 / self.fade_len as f32 } else { 1.0 };
+            let fade = if self.fade_pos < self.fade_len {
+                self.fade_pos as f32 / self.fade_len as f32
+            } else {
+                1.0
+            };
             if self.fade_pos < self.fade_len {
                 self.fade_pos += 1;
             }
@@ -355,7 +413,9 @@ impl RigChain {
             Some(conv) => {
                 for s in io.iter_mut() {
                     let wet = conv.process(*s);
-                    *s = cab.lp.process(cab.presence.process(cab.mud.process(cab.hp.process(wet))));
+                    *s = cab
+                        .lp
+                        .process(cab.presence.process(cab.mud.process(cab.hp.process(wet))));
                 }
             }
             None => {
@@ -381,7 +441,9 @@ mod tests {
     }
 
     fn sine(freq: f32, amp: f32, n: usize) -> Vec<f32> {
-        (0..n).map(|i| amp * (2.0 * std::f32::consts::PI * freq * i as f32 / SR).sin()).collect()
+        (0..n)
+            .map(|i| amp * (2.0 * std::f32::consts::PI * freq * i as f32 / SR).sin())
+            .collect()
     }
 
     fn open_chain(params: RigParams) -> RigChain {
@@ -410,11 +472,18 @@ mod tests {
 
     #[test]
     fn nam_off_is_a_gentle_lowpass_through_the_limiter() {
-        let mut chain = open_chain(RigParams { nam_enabled: false, ..RigParams::default() });
+        let mut chain = open_chain(RigParams {
+            nam_enabled: false,
+            ..RigParams::default()
+        });
         let mut block = sine(220.0, 0.2, 48_000);
         chain.process_block(&mut block);
         let peak = block[24_000..].iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        let expected = 0.2 * 0.85 * 0.9 * crate::audio::rig::compressor::Curve::new(&CompressorSettings::LIMITER).makeup_gain() as f32;
+        let expected = 0.2
+            * 0.85
+            * 0.9
+            * crate::audio::rig::compressor::Curve::new(&CompressorSettings::LIMITER).makeup_gain()
+                as f32;
         assert!((peak - expected).abs() < 0.01, "peak {peak} vs {expected}");
     }
 
@@ -434,7 +503,10 @@ mod tests {
             let peak = tail.iter().fold(0.0f32, |m, s| m.max(s.abs()));
             assert!(tail.iter().all(|s| s.is_finite()), "{name}");
             assert!(peak > 0.01, "{name} should make sound, peak {peak}");
-            assert!(peak <= 1.0, "{name} must stay below full scale, peak {peak}");
+            assert!(
+                peak <= 1.0,
+                "{name} must stay below full scale, peak {peak}"
+            );
         }
     }
 
@@ -443,15 +515,19 @@ mod tests {
     #[test]
     fn mismatched_rate_is_resampled_and_keeps_pitch() {
         let rate = 44_100.0f32;
-        let model = LoadedModel::from_json(&bundled_model_json("jc"), rate as f64).unwrap();
+        let model = LoadedModel::from_json(&bundled_model_json("jc"), f64::from(rate)).unwrap();
         assert!(model.is_resampled());
         let mut chain = RigChain::new(rate);
-        chain.set_params(RigParams { cab_enabled: false, ..RigParams::default() });
+        chain.set_params(RigParams {
+            cab_enabled: false,
+            ..RigParams::default()
+        });
         chain.set_output_open(true);
         chain.set_model(Some(Box::new(model)));
         let f0 = 196.0f32;
-        let mut audio: Vec<f32> =
-            (0..44_100).map(|i| 0.2 * (2.0 * std::f32::consts::PI * f0 * i as f32 / rate).sin()).collect();
+        let mut audio: Vec<f32> = (0..44_100)
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * f0 * i as f32 / rate).sin())
+            .collect();
         for block in audio.chunks_mut(64) {
             chain.process_block(block);
         }
@@ -475,30 +551,41 @@ mod tests {
             .map(|(k, pos)| crate::audio::rig::pedals::PedalSpec {
                 kind: (*k).into(),
                 position: (*pos).into(),
-                params: Default::default(),
+                params: std::collections::HashMap::default(),
             })
             .collect();
-        Box::new(PedalChain::build(&specs, SR as f64))
+        Box::new(PedalChain::build(&specs, f64::from(SR)))
     }
 
     #[test]
     fn pedal_swap_dips_then_recovers_and_hands_back_the_old_chain() {
-        let mut chain = open_chain(RigParams { nam_enabled: false, ..RigParams::default() });
+        let mut chain = open_chain(RigParams {
+            nam_enabled: false,
+            ..RigParams::default()
+        });
         let mut warm = sine(220.0, 0.2, 4800);
         chain.process_block(&mut warm);
         assert!(chain.set_pedals(board(&[("ts808", "pre")])).is_none());
         let mut audio = sine(220.0, 0.2, 4800);
         chain.process_block(&mut audio);
-        let dip = audio[..400].iter().fold(f32::MAX, |m, s| m.min(s.abs().max(1e-9)));
+        let dip = audio[..400]
+            .iter()
+            .fold(f32::MAX, |m, s| m.min(s.abs().max(1e-9)));
         assert!(dip < 1e-3, "output should dip to silence for the swap");
         let tail_peak = audio[2400..].iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(tail_peak > 0.05, "and come back, peak {tail_peak}");
-        assert!(chain.take_retired_pedals().is_some(), "the empty chain comes back to be dropped");
+        assert!(
+            chain.take_retired_pedals().is_some(),
+            "the empty chain comes back to be dropped"
+        );
     }
 
     #[test]
     fn post_reverb_makes_the_output_stereo() {
-        let mut chain = open_chain(RigParams { nam_enabled: false, ..RigParams::default() });
+        let mut chain = open_chain(RigParams {
+            nam_enabled: false,
+            ..RigParams::default()
+        });
         chain.set_pedals(board(&[("reverb", "post")]));
         let mut left = sine(330.0, 0.2, MAX_BLOCK);
         let mut right = vec![0.0; MAX_BLOCK];
@@ -518,10 +605,20 @@ mod tests {
 
     #[test]
     fn cab_ir_changes_the_signal_and_replaced_parts_come_back() {
-        let mut chain = open_chain(RigParams { nam_enabled: true, cab_enabled: true, ..RigParams::default() });
-        let ir: Vec<f32> = (0..512).map(|i| (-(i as f32) / 60.0).exp() * if i % 2 == 0 { 1.0 } else { -0.6 }).collect();
-        assert!(chain.set_ir(Some(Box::new(Convolver::new(&ir, SR as f64).unwrap()))).is_none());
-        let replaced = chain.set_ir(Some(Box::new(Convolver::new(&ir, SR as f64).unwrap())));
+        let mut chain = open_chain(RigParams {
+            nam_enabled: true,
+            cab_enabled: true,
+            ..RigParams::default()
+        });
+        let ir: Vec<f32> = (0..512)
+            .map(|i| (-(i as f32) / 60.0).exp() * if i % 2 == 0 { 1.0 } else { -0.6 })
+            .collect();
+        assert!(
+            chain
+                .set_ir(Some(Box::new(Convolver::new(&ir, f64::from(SR)).unwrap())))
+                .is_none()
+        );
+        let replaced = chain.set_ir(Some(Box::new(Convolver::new(&ir, f64::from(SR)).unwrap())));
         assert!(replaced.is_some());
         let mut block = sine(440.0, 0.2, 4800);
         chain.process_block(&mut block);
@@ -530,17 +627,22 @@ mod tests {
 
     /// Run with `cargo test --release -- --ignored rig_realtime_budget --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "Manual real-time performance benchmark; run with --ignored"]
     fn rig_realtime_budget() {
-        let rate: f64 = std::env::var("RIG_RATE").ok().and_then(|v| v.parse().ok()).unwrap_or(48_000.0);
+        let rate: f64 = std::env::var("RIG_RATE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(48_000.0);
         let model = LoadedModel::from_json(&bundled_model_json("5153"), rate).unwrap();
         println!("device rate {rate}, resampled: {}", model.is_resampled());
         let mut chain = RigChain::new(rate as f32);
         chain.set_params(RigParams::default());
         chain.set_output_open(true);
         chain.set_model(Some(Box::new(model)));
-        let ir: Vec<f32> = (0..24_000).map(|i| (-(i as f32) / 2000.0).exp() * ((i * 7) % 5) as f32 / 5.0).collect();
-        chain.set_ir(Some(Box::new(Convolver::new(&ir, SR as f64).unwrap())));
+        let ir: Vec<f32> = (0..24_000)
+            .map(|i| (-(i as f32) / 2000.0).exp() * ((i * 7) % 5) as f32 / 5.0)
+            .collect();
+        chain.set_ir(Some(Box::new(Convolver::new(&ir, f64::from(SR)).unwrap())));
         // A busy board: two drives and a comp before the amp, mod + delay + 3 s reverb after.
         chain.set_pedals(board(&[
             ("comp", "pre"),
@@ -557,7 +659,11 @@ mod tests {
             chain.process_block(block);
         }
         let secs = start.elapsed().as_secs_f64();
-        println!("10 s of audio in {:.3} s ({:.1}% of one core)", secs, secs / 10.0 * 100.0);
+        println!(
+            "10 s of audio in {:.3} s ({:.1}% of one core)",
+            secs,
+            secs / 10.0 * 100.0
+        );
         assert!(secs < 5.0);
     }
 
@@ -569,22 +675,27 @@ mod tests {
     /// only (the live rig skips it for a real guitar).
     /// `CHAIN_REF_DIR=… cargo test --release -- --ignored rig_parity --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "Requires CHAIN_REF_DIR browser reference captures; run with --ignored"]
     fn rig_parity_with_web_audio() {
         use crate::audio::rig::pedals::PedalSpec;
         let dir = std::env::var("CHAIN_REF_DIR").expect("CHAIN_REF_DIR");
         let read = |name: &str| -> Vec<f32> {
             std::fs::read(format!("{dir}/{name}.f32"))
                 .unwrap()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect()
         };
-        let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/meta.json")).unwrap()).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(format!("{dir}/meta.json")).unwrap())
+                .unwrap();
         let sr = 48_000.0f64;
-        let energy = |x: &[f32]| x.iter().map(|&v| (v as f64).powi(2)).sum::<f64>();
+        let energy = |x: &[f32]| x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
         let rms_db = |x: &[f32]| 10.0 * (energy(x) / x.len() as f64).log10();
-        let peak_db = |x: &[f32]| 20.0 * (x.iter().fold(0.0f32, |m, v| m.max(v.abs())) as f64).log10();
+        let peak_db =
+            |x: &[f32]| 20.0 * f64::from(x.iter().fold(0.0f32, |m, v| m.max(v.abs()))).log10();
         for (rig, m) in meta.as_object().unwrap() {
             let params: RigParams = serde_json::from_value(m["params"].clone()).unwrap();
             let pedals: Vec<PedalSpec> = serde_json::from_value(m["pedals"].clone()).unwrap();
@@ -599,8 +710,12 @@ mod tests {
                 let web = read(&format!("web_{rig}_{level}"));
                 let mut chain = RigChain::new(sr as f32);
                 chain.set_params(params);
-                chain.set_model(Some(Box::new(LoadedModel::from_json(&bundled_model_json(model_file), sr).unwrap())));
-                chain.set_ir(Some(Box::new(Convolver::new(&read(&format!("ir_{rig}")), sr).unwrap())));
+                chain.set_model(Some(Box::new(
+                    LoadedModel::from_json(&bundled_model_json(model_file), sr).unwrap(),
+                )));
+                chain.set_ir(Some(Box::new(
+                    Convolver::new(&read(&format!("ir_{rig}")), sr).unwrap(),
+                )));
                 chain.set_pedals(Box::new(PedalChain::build(&pedals, sr)));
                 chain.set_output_open(true);
                 // pickupVoicing from pedalboardGraph.ts, for the comparison only.
@@ -612,7 +727,10 @@ mod tests {
                     "humbucker-neck" => {
                         let mut a = Biquad::new(BiquadKind::Peaking, sr, 310.0, 0.85, 2.4);
                         let mut b = Biquad::new(BiquadKind::Lowpass, sr, 2250.0, 1.15, 0.0);
-                        input.iter().map(|&x| b.process(a.process(x)) * 1.24).collect()
+                        input
+                            .iter()
+                            .map(|&x| b.process(a.process(x)) * 1.24)
+                            .collect()
                     }
                     other => panic!("voicing for {other}"),
                 };
@@ -623,7 +741,13 @@ mod tests {
                 let w = 9_600..native.len() - 1_600;
                 let (mut best_lag, mut best_esr) = (0i64, f64::MAX);
                 for lag in -800i64..=800 {
-                    let err: f64 = w.clone().map(|i| (native[(i as i64 + lag) as usize] as f64 - web[i] as f64).powi(2)).sum();
+                    let err: f64 = w
+                        .clone()
+                        .map(|i| {
+                            let j = i.saturating_add_signed(lag as isize);
+                            (f64::from(native[j]) - f64::from(web[i])).powi(2)
+                        })
+                        .sum();
                     let esr = err / energy(&web[w.clone()]);
                     if esr < best_esr {
                         best_esr = esr;
@@ -632,7 +756,12 @@ mod tests {
                 }
                 println!(
                     "{rig:17} in {level:3}: web rms {:6.1} dB peak {:5.1} | native rms {:6.1} dB peak {:5.1} | ESR {:.2e} @ {:+} smp",
-                    rms_db(&web[w.clone()]), peak_db(&web[w.clone()]), rms_db(&native[w.clone()]), peak_db(&native[w.clone()]), best_esr, best_lag
+                    rms_db(&web[w.clone()]),
+                    peak_db(&web[w.clone()]),
+                    rms_db(&native[w.clone()]),
+                    peak_db(&native[w]),
+                    best_esr,
+                    best_lag
                 );
             }
         }

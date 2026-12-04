@@ -64,7 +64,11 @@ pub fn resolve_bundled_sidecar(
 
 /// Prepends any discovered bundled sidecar directories to an existing PATH string.
 pub fn prepend_sidecar_dirs_to_path(base_path: &str, dirs: &[PathBuf]) -> String {
-    let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
+    let sep = if cfg!(target_os = "windows") {
+        ';'
+    } else {
+        ':'
+    };
     let mut parts: Vec<String> = Vec::new();
     for dir in dirs {
         let rendered = dir.to_string_lossy().to_string();
@@ -80,10 +84,7 @@ pub fn prepend_sidecar_dirs_to_path(base_path: &str, dirs: &[PathBuf]) -> String
 
 /// Returns true when the given path points to a readable, non-empty executable file.
 pub fn is_valid_binary(path: &Path) -> bool {
-    path.is_file()
-        && std::fs::metadata(path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
+    path.is_file() && std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
 }
 
 #[cfg(test)]
@@ -94,8 +95,15 @@ mod tests {
     fn prepends_sidecar_dirs_before_existing_path() {
         let dirs = vec![PathBuf::from("/app/sidecars"), PathBuf::from("/app/bin")];
         let joined = prepend_sidecar_dirs_to_path("/usr/bin:/bin", &dirs);
-        let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
-        assert_eq!(joined, format!("/app/sidecars{sep}/app/bin{sep}/usr/bin:/bin"));
+        let sep = if cfg!(target_os = "windows") {
+            ';'
+        } else {
+            ':'
+        };
+        assert_eq!(
+            joined,
+            format!("/app/sidecars{sep}/app/bin{sep}/usr/bin:/bin")
+        );
     }
 
     #[test]
