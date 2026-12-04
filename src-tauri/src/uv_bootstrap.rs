@@ -87,7 +87,8 @@ pub fn find_existing_uv(storage: &DesktopStorage, path_env: &str) -> Option<Path
         return Some(local);
     }
 
-    let candidates = vec![PathBuf::from(if cfg!(target_os = "windows") {
+    #[cfg_attr(target_os = "windows", allow(unused_mut))]
+    let mut candidates = vec![PathBuf::from(if cfg!(target_os = "windows") {
         "uv.exe"
     } else {
         "uv"

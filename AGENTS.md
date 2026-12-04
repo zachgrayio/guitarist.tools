@@ -28,7 +28,7 @@ Do not leave formatting drift or Clippy warnings behind. CI runs `cargo fmt --ch
   - Non-test code forbids `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `dbg!()`, `std::process::exit()`, and raw UTF-8 string slicing (`string_slice`). Propagate `Result`/`Option` or handle edge cases explicitly.
   - `unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "warn"` are enforced: keep `unsafe` blocks minimal and document every `unsafe` block with a `// SAFETY: ...` comment.
   - If a specific lint genuinely does not apply, use a narrow `#[expect(clippy::..., reason = "...")]` on the smallest scope rather than disabling lints crate-wide.
-- **CPU Targeting**: `.cargo/config.toml` sets portable SIMD baselines per OS/arch (`apple-m1` on macOS ARM64, `x86-64-v2` on x86_64 macOS/Windows/Linux, `+neon` on AArch64 Windows/Linux). Never hardcode `target-cpu=native` in `.cargo/config.toml` (it breaks distributed CI binaries); local machine-optimized builds opt in via `GUITARIST_NATIVE_CPU=1` or `npm run install -- --native-cpu`.
+- **CPU Targeting**: `.cargo/config.toml` sets portable SIMD baselines per OS/arch (`apple-m1` on macOS ARM64, `x86-64-v3` on x86_64 macOS/Windows/Linux, `+neon` on AArch64 Windows/Linux). Never hardcode `target-cpu=native` in `.cargo/config.toml` (it breaks distributed CI binaries); local machine-optimized builds opt in via `GUITARIST_NATIVE_CPU=1` or `npm run install -- --native-cpu`.
 - **Cross-Platform Parity**:
   - Suppress Windows console windows (`CREATE_NO_WINDOW`) on every background `Command` invocation.
   - Check both `#[cfg(target_os = "windows")]` and `#[cfg(not(target_os = "windows"))]` paths when touching `src-tauri/src/audio/`.
