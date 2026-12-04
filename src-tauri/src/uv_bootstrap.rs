@@ -423,6 +423,10 @@ fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg_attr(
+    not(target_os = "windows"),
+    allow(clippy::missing_const_for_fn, clippy::needless_pass_by_ref_mut)
+)]
 fn apply_no_window(cmd: &mut Command) {
     #[cfg(target_os = "windows")]
     {

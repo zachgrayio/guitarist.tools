@@ -58,10 +58,10 @@ pub fn sanitize(cmd: &mut Command) {
             }
         }
 
-        if let Some(ld_preload) = std::env::var_os("LD_PRELOAD") {
-            if ld_preload_references_appdir(ld_preload.to_string_lossy().as_ref(), app_dir) {
-                cmd.env_remove("LD_PRELOAD");
-            }
+        if let Some(ld_preload) = std::env::var_os("LD_PRELOAD")
+            && ld_preload_references_appdir(ld_preload.to_string_lossy().as_ref(), app_dir)
+        {
+            cmd.env_remove("LD_PRELOAD");
         }
     }
 }
@@ -132,16 +132,14 @@ fn sanitize_library_path(
     value: Option<&str>,
     fallback_dir: Option<&Path>,
 ) -> Option<String> {
-    let mut kept: Vec<String> = value
-        .map(|value| {
-            value
-                .split(':')
-                .filter(|entry| !entry.is_empty())
-                .filter(|entry| !Path::new(entry).starts_with(app_dir))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut kept: Vec<String> = value.map_or_else(Vec::new, |value| {
+        value
+            .split(':')
+            .filter(|entry| !entry.is_empty())
+            .filter(|entry| !Path::new(entry).starts_with(app_dir))
+            .map(str::to_string)
+            .collect()
+    });
 
     if let Some(fallback_dir) = fallback_dir {
         kept.push(fallback_dir.to_string_lossy().into_owned());
