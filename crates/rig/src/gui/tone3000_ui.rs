@@ -692,15 +692,8 @@ impl Tone3000Browser {
 
         if self.tab == T3kTab::Favorites || self.tab == T3kTab::Downloaded {
             ui.horizontal(|ui| {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.library_query)
-                        .hint_text(if self.tab == T3kTab::Favorites {
-                            "Filter your favorited tones..."
-                        } else {
-                            "Filter your downloaded tones..."
-                        })
-                        .desired_width(280.0),
-                );
+                let resp = ui
+                    .add(egui::TextEdit::singleline(&mut self.library_query).desired_width(280.0));
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if enter || ui.button("Filter").clicked() {
                     self.page = 1;
@@ -713,11 +706,8 @@ impl Tone3000Browser {
         // Search tab controls
         let mut should_search = false;
         ui.horizontal(|ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.search.query)
-                    .hint_text("Search amps, cabs, pedals (e.g. 5150, plexi, mesa v30, twin)...")
-                    .desired_width(300.0),
-            );
+            let resp =
+                ui.add(egui::TextEdit::singleline(&mut self.search.query).desired_width(300.0));
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 should_search = true;
             }
