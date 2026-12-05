@@ -1,5 +1,3 @@
-use std::f32::consts::TAU;
-
 /// Channel selector for any single- or multi-channel USB audio interface or guitar amp modeler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelSelect {
@@ -231,126 +229,7 @@ impl OnsetDetector {
     }
 }
 
-/// Zero-allocation woodblock/click oscillator rendered directly inside the CoreAudio output callback.
-pub struct ClickVoice {
-    remaining_samples: u32,
-    total_samples: u32,
-    phase: f32,
-    start_freq: f32,
-    end_freq: f32,
-    gain: f32,
-    is_chirp: bool,
-}
-
-impl ClickVoice {
-    pub const fn new() -> Self {
-        Self {
-            remaining_samples: 0,
-            total_samples: 1,
-            phase: 0.0,
-            start_freq: 1100.0,
-            end_freq: 550.0,
-            gain: 0.0,
-            is_chirp: false,
-        }
-    }
-
-    /// Triggers a click voice with 3-tier dynamic hierarchy: 2 = bar accent, 1 = beat, 0 = subdivision.
-    pub fn trigger_click(&mut self, sample_rate: f32, click_tier: u8, sound_kind: u8) {
-        let dur_sec = if sound_kind == 2 {
-            0.065
-        } else if click_tier == 0 {
-            0.028
-        } else {
-            0.042
-        };
-        self.total_samples = (sample_rate * dur_sec).max(16.0) as u32;
-        self.remaining_samples = self.total_samples;
-        self.phase = 0.0;
-        self.is_chirp = false;
-        self.gain = match click_tier {
-            2 => 0.68,
-            1 => 0.46,
-            _ => 0.24,
-        };
-        match sound_kind {
-            1 => {
-                self.start_freq = match click_tier {
-                    2 => 1120.0,
-                    1 => 840.0,
-                    _ => 640.0,
-                };
-                self.end_freq = self.start_freq;
-            }
-            2 => {
-                self.start_freq = match click_tier {
-                    2 => 980.0,
-                    1 => 780.0,
-                    _ => 620.0,
-                };
-                self.end_freq = self.start_freq * 0.92;
-            }
-            _ => {
-                self.start_freq = match click_tier {
-                    2 => 1520.0,
-                    1 => 1140.0,
-                    _ => 880.0,
-                };
-                self.end_freq = self.start_freq * 0.5;
-            }
-        }
-    }
-
-    /// Fires a razor-sharp 3ms high-frequency impulse burst used by the loopback ping latency test.
-    pub fn trigger_loopback_ping(&mut self, sample_rate: f32) {
-        self.total_samples = (sample_rate * 0.003).max(24.0) as u32;
-        self.remaining_samples = self.total_samples;
-        self.phase = 0.0;
-        self.start_freq = 2800.0;
-        self.end_freq = 4200.0;
-        self.gain = 0.85;
-        self.is_chirp = true;
-    }
-
-    pub fn next_sample(&mut self, sample_rate: f32) -> f32 {
-        if self.remaining_samples == 0 {
-            return 0.0;
-        }
-        let progress = 1.0 - (self.remaining_samples as f32 / self.total_samples as f32);
-        let freq = self.start_freq + (self.end_freq - self.start_freq) * progress;
-        self.phase = (self.phase + TAU * freq / sample_rate) % TAU;
-
-        let env = if self.is_chirp {
-            (1.0 - progress).powf(0.8)
-        } else {
-            (-progress * 6.0).exp()
-        };
-
-        self.remaining_samples -= 1;
-        self.phase.sin() * env * self.gain
-    }
-}
-
-/// Returns the click tier (`Some(2)` downbeat, `Some(1)` beat, `Some(0)` subdivision) for a 16th-note slot.
-/// `subdivision_code`: 0 = half (1/2), 1 = quarter (1/4), 2 = eighth (1/8), 3 = sixteenth (1/16).
-pub const fn click_tier_for_slot(slot_in_bar: u32, subdivision_code: u8) -> Option<u8> {
-    let step: u32 = match subdivision_code {
-        0 => 8,
-        2 => 2,
-        3 => 1,
-        _ => 4,
-    };
-    if !slot_in_bar.is_multiple_of(step) {
-        return None;
-    }
-    if slot_in_bar == 0 {
-        Some(2)
-    } else if slot_in_bar.is_multiple_of(4) {
-        Some(1)
-    } else {
-        Some(0)
-    }
-}
+pub use rig_core::metronome::{ClickVoice, click_tier_for_slot};
 
 /// Writes the metronome click strictly to the primary stereo monitoring pair (Ch 1–2)
 /// and silences auxiliary output channels (Ch 3–4, Ch 5–8) so multi-channel USB guitar
@@ -395,6 +274,8 @@ pub fn summarize_latency_ms(readings: &[f64]) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::TAU;
+
     use super::*;
 
     #[test]

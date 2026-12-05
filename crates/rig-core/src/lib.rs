@@ -3,4 +3,6 @@
 pub mod devices;
 pub mod hal;
 pub mod ir;
+pub mod metronome;
+pub mod pitch;
 pub mod rig;

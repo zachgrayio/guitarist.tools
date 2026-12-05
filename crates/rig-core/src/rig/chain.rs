@@ -16,8 +16,10 @@ use super::compressor::{Compressor, CompressorSettings};
 use super::convolver::Convolver;
 use super::filters::{Biquad, BiquadKind, DcBlocker};
 use super::gate::{DEFAULT_INPUT_GATE_DB, INPUT_GATE_MIN_DB, InputNoiseGate};
+use super::modulation::TempoContext;
 use super::pedals::PedalChain;
 use super::resampler::RateBridge;
+use crate::metronome::{MetronomeConfig, MetronomeEngine, MetronomeStatus};
 
 const fn default_input_gate_db_off() -> f32 {
     INPUT_GATE_MIN_DB
@@ -168,6 +170,7 @@ pub struct RigChain {
     swap_gain: f32,
     swap_down: f32,
     swap_up: f32,
+    metronome: MetronomeEngine,
     #[cfg(test)]
     test_right: Vec<f32>,
 }
@@ -211,6 +214,7 @@ impl RigChain {
             swap_gain: 1.0,
             swap_down: 1.0 / (SWAP_DOWN_SEC * sample_rate.max(8000.0)),
             swap_up: 1.0 / (SWAP_UP_SEC * sample_rate.max(8000.0)),
+            metronome: MetronomeEngine::new(sr),
             #[cfg(test)]
             test_right: vec![0.0; MAX_BLOCK],
         };
@@ -282,6 +286,15 @@ impl RigChain {
         self.gate_target = if open { 1.0 } else { 0.0 };
     }
 
+    pub fn set_metronome(&mut self, config: MetronomeConfig) {
+        self.metronome.set_config(config);
+    }
+
+    #[must_use]
+    pub const fn metronome_status(&self) -> MetronomeStatus {
+        self.metronome.status()
+    }
+
     /// True while the front-of-chain input noise gate is actively attenuating the input.
     #[must_use]
     pub const fn is_input_gate_clamping(&self) -> bool {
@@ -293,15 +306,24 @@ impl RigChain {
     pub fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) {
         debug_assert!(left.len() <= MAX_BLOCK && right.len() >= left.len());
         let n = left.len();
-        self.process_mono_section(left);
-        for (l, r) in left.iter_mut().zip(right[..n].iter_mut()) {
+        let met_cfg = self.metronome.config();
+        let start_q = self.metronome.quarter_pos();
+        let q_step = (met_cfg.bpm / 60.0) / f64::from(self.sample_rate.max(8_000.0));
+        self.process_mono_section(left, start_q, q_step);
+        for (i, (l, r)) in left.iter_mut().zip(right[..n].iter_mut()).enumerate() {
             self.advance_swap();
-            let (pl, pr) = self.pedals.process_post(*l);
+            let tempo = TempoContext {
+                bpm: met_cfg.bpm,
+                time_sig: met_cfg.time_sig,
+                quarter_pos: start_q + (i as f64) * q_step,
+            };
+            let (pl, pr) = self.pedals.process_post(*l, tempo);
             let (ll, lr) = self.limiter.process_stereo(pl, pr);
             self.gate_gain += (self.gate_target - self.gate_gain) * self.gate_coef;
             let g = self.master * self.gate_gain * self.swap_gain;
-            *l = ll * g;
-            *r = lr * g;
+            let click = self.metronome.next_sample();
+            *l = (ll * g + click).clamp(-1.0, 1.0);
+            *r = (lr * g + click).clamp(-1.0, 1.0);
         }
     }
 
@@ -342,11 +364,17 @@ impl RigChain {
         }
     }
 
-    fn process_mono_section(&mut self, io: &mut [f32]) {
+    fn process_mono_section(&mut self, io: &mut [f32], start_q: f64, q_step: f64) {
         let p = self.params;
-        for s in io.iter_mut() {
+        let met_cfg = self.metronome.config();
+        for (i, s) in io.iter_mut().enumerate() {
             let gated = self.input_gate.process(*s * self.trim);
-            *s = self.pedals.process_pre(gated);
+            let tempo = TempoContext {
+                bpm: met_cfg.bpm,
+                time_sig: met_cfg.time_sig,
+                quarter_pos: start_q + (i as f64) * q_step,
+            };
+            *s = self.pedals.process_pre(gated, tempo);
         }
 
         if p.nam_enabled {

@@ -12,6 +12,11 @@ use eframe::egui::{
     Vec2, ViewportCommand,
 };
 use rig_core::devices::list_audio_devices;
+use rig_core::metronome::{
+    ClickSound, MAX_BPM, MIN_BPM, MetronomeConfig, MetronomeSubdivision, NoteDuration,
+    TimeSignature,
+};
+use rig_core::pitch::{NativePitchEvent, midi_note_name, pitch_relative_to_a4};
 use rig_core::rig::chain::RigParams;
 use rig_core::rig::engine::{
     LiveRigDriverOption, LiveRigStartConfig, LiveRigStatus, list_live_rig_drivers,
@@ -20,7 +25,7 @@ use rig_core::rig::gate::{INPUT_GATE_MAX_DB, INPUT_GATE_MIN_DB, INPUT_GATE_OFF_D
 
 use crate::catalog::{
     DiscoveredAsset, PEDAL_CATALOG, PedalCategory, PedalPosition, PedalSlot, RigPresetFile,
-    discover_bundled_assets, find_pedal_def,
+    discover_bundled_assets, find_pedal_def, pedal_sync_meta,
 };
 use crate::widgets::{
     ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_ELEVATED, BG_SURFACE,
@@ -112,6 +117,21 @@ pub struct RigApp {
     params_dirty: bool,
     pedals_dirty: bool,
 
+    // Master metronome & tempo sync
+    metronome: MetronomeConfig,
+    metronome_dirty: bool,
+    tap_times: Vec<Instant>,
+
+    // Native chromatic tuner (window + bottom-right live bar)
+    show_tuner_window: bool,
+    live_tuner_enabled: bool,
+    tuner_mode_hz: bool,
+    tuner_a4_hz: f64,
+    tuner_mute: bool,
+    tuner_pre_mute_output_open: bool,
+    tuner_smoothed_cents: f32,
+    tuner_held_pitch: Option<(NativePitchEvent, Instant)>,
+
     // Optional automated framebuffer capture for visual inspection
     screenshot_path: Option<PathBuf>,
     screenshot_frames: u32,
@@ -152,7 +172,10 @@ impl RigApp {
         ];
 
         let params = RigParams::default();
+        let metronome = MetronomeConfig::default();
         controller.set_params(params);
+        controller.set_metronome(metronome);
+        controller.set_tuner_active(true);
         if let Some(ref m) = default_model {
             controller.load_model(Some(m.clone()));
         }
@@ -190,6 +213,17 @@ impl RigApp {
             insert_index: 2,
             params_dirty: false,
             pedals_dirty: true,
+            metronome,
+            metronome_dirty: false,
+            tap_times: Vec::new(),
+            show_tuner_window: false,
+            live_tuner_enabled: true,
+            tuner_mode_hz: false,
+            tuner_a4_hz: 440.0,
+            tuner_mute: false,
+            tuner_pre_mute_output_open: false,
+            tuner_smoothed_cents: 0.0,
+            tuner_held_pitch: None,
             screenshot_path,
             screenshot_frames: 0,
             screenshot_requested: false,
@@ -291,7 +325,7 @@ impl RigApp {
                     if !st.driver_id.is_empty() {
                         self.selected_driver.clone_from(&st.driver_id);
                     }
-                    self.status = st;
+                    self.status = *st;
                     self.last_error = None;
                     self.set_toast("Live rig audio started");
                 }
@@ -338,6 +372,24 @@ impl RigApp {
         if self.pedals_dirty {
             self.sync_pedals_to_engine();
             self.pedals_dirty = false;
+        }
+        if self.metronome_dirty {
+            self.controller.set_metronome(self.metronome);
+            self.metronome_dirty = false;
+        }
+
+        // Smooth tuner pitch with ~900 ms note hold so the needle glides cleanly.
+        let now = Instant::now();
+        if let Some(p) = self.status.pitch {
+            self.tuner_held_pitch = Some((p, now));
+            let (_, cents, _) = pitch_relative_to_a4(p.frequency, self.tuner_a4_hz);
+            self.tuner_smoothed_cents =
+                self.tuner_smoothed_cents * 0.72 + (cents as f32).clamp(-50.0, 50.0) * 0.28;
+        } else if let Some((_, held_at)) = self.tuner_held_pitch
+            && now.duration_since(held_at) > Duration::from_millis(900)
+        {
+            self.tuner_held_pitch = None;
+            self.tuner_smoothed_cents *= 0.85;
         }
     }
 
@@ -513,6 +565,10 @@ impl RigApp {
             pedals,
             model_path: self.active_model_path.clone(),
             ir_path: self.active_ir_path.clone(),
+            metronome: MetronomeConfig {
+                playing: false,
+                ..self.metronome
+            },
         };
         match serde_json::to_string_pretty(&preset)
             .map_err(|e| format!("Serialize error: {e}"))
@@ -566,8 +622,13 @@ impl RigApp {
                     .unwrap_or(FIRST_PEDAL_ID)
                     .saturating_add(1);
                 self.selected_id = AMP_NODE_ID;
+                self.metronome = MetronomeConfig {
+                    playing: false,
+                    ..preset.metronome.sanitized()
+                };
                 self.params_dirty = true;
                 self.pedals_dirty = true;
+                self.metronome_dirty = true;
                 self.controller.load_model(preset.model_path);
                 self.controller.load_ir(preset.ir_path);
                 self.set_toast(format!("Loaded preset '{}'", preset.name));
@@ -587,6 +648,7 @@ impl eframe::App for RigApp {
         }
 
         self.render_top_bar(ctx);
+        self.render_metronome_bar(ctx);
         self.render_bottom_deck(ctx);
 
         egui::CentralPanel::default()
@@ -613,6 +675,7 @@ impl eframe::App for RigApp {
 
         self.render_audio_settings_window(ctx);
         self.render_add_pedal_window(ctx);
+        self.render_tuner_window(ctx);
     }
 }
 
@@ -896,6 +959,22 @@ impl RigApp {
         } else {
             "Bypassed".to_string()
         };
+        let pedal_sync_sub = match block {
+            ChainBlock::Pedal(slot) => pedal_sync_meta(&slot.kind).and_then(|(_, default_div)| {
+                let synced = slot.params.get("sync").copied().unwrap_or(0.0) >= 0.5;
+                synced.then(|| {
+                    let idx = slot
+                        .params
+                        .get("syncDiv")
+                        .copied()
+                        .unwrap_or(default_div.as_index() as f64)
+                        .round()
+                        .max(0.0) as usize;
+                    format!("SYNC {}", NoteDuration::from_index(idx).label())
+                })
+            }),
+            _ => None,
+        };
 
         let spec = match block {
             ChainBlock::Gate => {
@@ -951,7 +1030,7 @@ impl RigApp {
                         PedalPosition::Post => "POST FX",
                     },
                     title: def.name,
-                    subtitle: def.brand,
+                    subtitle: pedal_sync_sub.as_deref().unwrap_or(def.brand),
                     accent: def.tile_accent(),
                     icon,
                     enabled: slot.enabled,
@@ -1027,6 +1106,878 @@ impl RigApp {
                 target_id: id,
                 after,
             });
+        }
+    }
+
+    fn handle_tap_tempo(&mut self) {
+        let now = Instant::now();
+        if let Some(&last) = self.tap_times.last()
+            && now.duration_since(last).as_secs_f64() > 2.0
+        {
+            self.tap_times.clear();
+        }
+        self.tap_times.push(now);
+        if self.tap_times.len() > 6 {
+            self.tap_times.remove(0);
+        }
+        if self.tap_times.len() >= 2 {
+            let intervals: Vec<f64> = self
+                .tap_times
+                .windows(2)
+                .map(|w| w[1].duration_since(w[0]).as_secs_f64())
+                .filter(|&d| d > 0.15 && d < 2.2)
+                .collect();
+            if !intervals.is_empty() {
+                let avg = intervals.iter().sum::<f64>() / intervals.len() as f64;
+                let bpm = (60.0 / avg).clamp(MIN_BPM, MAX_BPM).round();
+                if (bpm - self.metronome.bpm).abs() >= 0.5 {
+                    self.metronome.bpm = bpm;
+                    self.metronome_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn count_synced_pedals(&self) -> usize {
+        self.chain
+            .iter()
+            .filter(|b| match b {
+                ChainBlock::Pedal(slot) => {
+                    slot.enabled
+                        && pedal_sync_meta(&slot.kind).is_some()
+                        && slot.params.get("sync").copied().unwrap_or(0.0) >= 0.5
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    fn sync_tuner_active(&self) {
+        self.controller
+            .set_tuner_active(self.live_tuner_enabled || self.show_tuner_window);
+    }
+
+    fn set_tuner_mute(&mut self, mute: bool) {
+        if mute == self.tuner_mute {
+            return;
+        }
+        self.tuner_mute = mute;
+        if mute {
+            self.tuner_pre_mute_output_open = self.status.output_open;
+            if self.status.running {
+                self.controller.set_output_open(false);
+            }
+        } else if self.status.running && self.tuner_pre_mute_output_open {
+            self.controller.set_output_open(true);
+        }
+    }
+
+    fn active_tuner_readout(&self) -> Option<(&'static str, f64, f64, f32, bool)> {
+        let (ev, _) = self.tuner_held_pitch?;
+        let (midi, cents, target_hz) = pitch_relative_to_a4(ev.frequency, self.tuner_a4_hz);
+        let smooth = self.tuner_smoothed_cents.clamp(-50.0, 50.0);
+        let in_tune = cents.abs() <= 2.0 && smooth.abs() <= 2.0;
+        Some((
+            midi_note_name(midi),
+            ev.frequency,
+            target_hz,
+            smooth,
+            in_tune,
+        ))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Compact transport bar housing aligned metronome controls on the left and live tuner on the right"
+    )]
+    fn render_metronome_bar(&mut self, ctx: &egui::Context) {
+        const CTRL_H: f32 = 20.0;
+        const CTRL_R: CornerRadius = CornerRadius::same(4);
+
+        egui::TopBottomPanel::bottom("qc_metronome_bar")
+            .exact_height(28.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                    .inner_margin(Margin::symmetric(10, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().interact_size = Vec2::new(20.0, CTRL_H);
+                ui.spacing_mut().button_padding = Vec2::new(6.0, 0.0);
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
+                ui.spacing_mut().slider_width = 58.0;
+
+                ui.horizontal_centered(|ui| {
+                    // Compact Click Play / Stop button
+                    let playing = self.metronome.playing;
+                    let click_btn = egui::Button::new(
+                        RichText::new(if playing { "■ CLICK" } else { "▶ CLICK" })
+                            .monospace()
+                            .strong()
+                            .size(10.0)
+                            .color(if playing { ACCENT_GREEN } else { TEXT_PRIMARY }),
+                    )
+                    .fill(if playing {
+                        Color32::from_rgb(16, 46, 32)
+                    } else {
+                        BG_ELEVATED
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if playing { ACCENT_GREEN } else { BORDER_DIM },
+                    ))
+                    .corner_radius(CTRL_R)
+                    .min_size(Vec2::new(64.0, CTRL_H));
+                    if ui.add(click_btn).clicked() {
+                        self.metronome.playing = !playing;
+                        self.metronome_dirty = true;
+                    }
+
+                    // Beat indicator LEDs (vertically centered)
+                    let beats = self.metronome.time_sig.numerator.clamp(1, 12);
+                    let active_beat = self.status.metronome.beat_in_bar;
+                    let live_playing = self.status.running && self.status.metronome.playing;
+                    ui.add_space(2.0);
+                    for b in 0..beats {
+                        let is_active = live_playing && active_beat == b;
+                        let color = if b == 0 { ACCENT_AMBER } else { ACCENT_CYAN };
+                        led_dot(ui, is_active, color, if b == 0 { 3.5 } else { 2.8 });
+                    }
+
+                    ui.add_space(2.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+
+                    // BPM − / DragValue / + / TAP (all uniform 20px height)
+                    let minus_btn = egui::Button::new(
+                        RichText::new("−")
+                            .monospace()
+                            .strong()
+                            .size(11.0)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .fill(BG_ELEVATED)
+                    .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                    .corner_radius(CTRL_R)
+                    .min_size(Vec2::new(20.0, CTRL_H));
+                    if ui.add(minus_btn).clicked() {
+                        self.metronome.bpm = (self.metronome.bpm - 1.0).clamp(MIN_BPM, MAX_BPM);
+                        self.metronome_dirty = true;
+                    }
+
+                    let mut bpm = self.metronome.bpm;
+                    if ui
+                        .add_sized(
+                            Vec2::new(64.0, CTRL_H),
+                            egui::DragValue::new(&mut bpm)
+                                .range(MIN_BPM..=MAX_BPM)
+                                .speed(0.5)
+                                .fixed_decimals(0)
+                                .suffix(" BPM"),
+                        )
+                        .changed()
+                    {
+                        self.metronome.bpm = bpm.clamp(MIN_BPM, MAX_BPM);
+                        self.metronome_dirty = true;
+                    }
+
+                    let plus_btn = egui::Button::new(
+                        RichText::new("+")
+                            .monospace()
+                            .strong()
+                            .size(11.0)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .fill(BG_ELEVATED)
+                    .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                    .corner_radius(CTRL_R)
+                    .min_size(Vec2::new(20.0, CTRL_H));
+                    if ui.add(plus_btn).clicked() {
+                        self.metronome.bpm = (self.metronome.bpm + 1.0).clamp(MIN_BPM, MAX_BPM);
+                        self.metronome_dirty = true;
+                    }
+
+                    let tap_btn = egui::Button::new(
+                        RichText::new("TAP")
+                            .monospace()
+                            .strong()
+                            .size(9.5)
+                            .color(ACCENT_AMBER),
+                    )
+                    .fill(BG_ELEVATED)
+                    .stroke(Stroke::new(1.0_f32, BORDER_DIM))
+                    .corner_radius(CTRL_R)
+                    .min_size(Vec2::new(34.0, CTRL_H));
+                    if ui
+                        .add(tap_btn)
+                        .on_hover_text("Tap repeatedly to set master BPM")
+                        .clicked()
+                    {
+                        self.handle_tap_tempo();
+                    }
+
+                    ui.add_space(2.0);
+                    ui.separator();
+                    ui.add_space(2.0);
+
+                    // Time signature (2/4, 3/4, 4/4, 5/4, 6/8, 7/8, 9/8, 12/8)
+                    egui::ComboBox::from_id_salt("met_time_sig")
+                        .width(46.0)
+                        .selected_text(
+                            RichText::new(self.metronome.time_sig.label())
+                                .monospace()
+                                .size(10.5),
+                        )
+                        .show_ui(ui, |ui| {
+                            for &ts in TimeSignature::PRESETS {
+                                if ui
+                                    .selectable_value(&mut self.metronome.time_sig, ts, ts.label())
+                                    .changed()
+                                {
+                                    self.metronome_dirty = true;
+                                }
+                            }
+                        });
+
+                    // Click subdivision (1x, 2x, 3x T, 4x)
+                    egui::ComboBox::from_id_salt("met_subdiv")
+                        .width(52.0)
+                        .selected_text(
+                            RichText::new(self.metronome.subdivision.label())
+                                .monospace()
+                                .size(10.5),
+                        )
+                        .show_ui(ui, |ui| {
+                            for &sub in MetronomeSubdivision::ALL {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.metronome.subdivision,
+                                        sub,
+                                        sub.label(),
+                                    )
+                                    .changed()
+                                {
+                                    self.metronome_dirty = true;
+                                }
+                            }
+                        });
+
+                    // Click timbre
+                    egui::ComboBox::from_id_salt("met_sound")
+                        .width(64.0)
+                        .selected_text(
+                            RichText::new(self.metronome.sound.label())
+                                .monospace()
+                                .size(10.5),
+                        )
+                        .show_ui(ui, |ui| {
+                            for &snd in ClickSound::ALL {
+                                if ui
+                                    .selectable_value(&mut self.metronome.sound, snd, snd.label())
+                                    .changed()
+                                {
+                                    self.metronome_dirty = true;
+                                }
+                            }
+                        });
+
+                    // Click volume
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("VOL").monospace().size(9.5).color(TEXT_MUTED));
+                    let mut vol_pct = (self.metronome.volume * 100.0).round();
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut vol_pct, 0.0..=100.0)
+                                .show_value(false)
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .on_hover_text(format!("Click volume: {vol_pct:.0}%"))
+                        .changed()
+                    {
+                        self.metronome.volume = (vol_pct / 100.0).clamp(0.0, 1.0);
+                        self.metronome_dirty = true;
+                    }
+
+                    // Right side: Live Tuner strip + FX Sync badge
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.render_live_tuner_strip(ui, CTRL_H, CTRL_R);
+
+                        let synced_count = self.count_synced_pedals();
+                        if synced_count > 0 {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("SYNC {synced_count}"))
+                                    .monospace()
+                                    .strong()
+                                    .size(9.5)
+                                    .color(ACCENT_CYAN),
+                            );
+                        }
+                        if self.metronome.playing && !self.status.running {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Audio Off")
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(ACCENT_AMBER),
+                            );
+                        }
+                    });
+                });
+            });
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Compact bottom-right live tuner widget with custom-painted center target ring and sliding pitch dot"
+    )]
+    fn render_live_tuner_strip(&mut self, ui: &mut Ui, ctrl_h: f32, ctrl_r: CornerRadius) {
+        if !self.live_tuner_enabled {
+            let btn = egui::Button::new(
+                RichText::new("TUNER")
+                    .monospace()
+                    .strong()
+                    .size(10.0)
+                    .color(if self.show_tuner_window {
+                        ACCENT_CYAN
+                    } else {
+                        TEXT_SECONDARY
+                    }),
+            )
+            .fill(BG_ELEVATED)
+            .stroke(Stroke::new(
+                1.0_f32,
+                if self.show_tuner_window {
+                    ACCENT_CYAN
+                } else {
+                    BORDER_DIM
+                },
+            ))
+            .corner_radius(ctrl_r)
+            .min_size(Vec2::new(56.0, ctrl_h));
+            if ui.add(btn).on_hover_text("Open Chromatic Tuner").clicked() {
+                self.show_tuner_window = !self.show_tuner_window;
+                if !self.show_tuner_window {
+                    self.set_tuner_mute(false);
+                }
+                self.sync_tuner_active();
+            }
+            return;
+        }
+
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(118.0, ctrl_h), Sense::click());
+        let p = ui.painter();
+        let bg = if self.show_tuner_window {
+            Color32::from_rgb(20, 32, 40)
+        } else if resp.hovered() {
+            BG_ELEVATED
+        } else {
+            Color32::from_rgb(16, 17, 20)
+        };
+        let border = if self.show_tuner_window {
+            ACCENT_CYAN
+        } else if resp.hovered() {
+            Color32::from_rgb(76, 82, 92)
+        } else {
+            BORDER_DIM
+        };
+        p.rect_filled(rect, ctrl_r, bg);
+        p.rect_stroke(
+            rect,
+            ctrl_r,
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let readout = self.active_tuner_readout();
+        let (note_str, note_color) = match readout {
+            Some((name, _, _, _, true)) => (name, ACCENT_GREEN),
+            Some((name, _, _, _, false)) => (name, TEXT_PRIMARY),
+            None => ("--", TEXT_MUTED),
+        };
+
+        // Note name on the left of the mini live tuner
+        p.text(
+            egui::pos2(rect.left() + 17.0, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            note_str,
+            egui::FontId::monospace(11.5),
+            note_color,
+        );
+
+        // Mini dot gauge on the right (NeuralDSP style: · · ● · · with sliding indicator dot)
+        let track_left = rect.left() + 36.0;
+        let track_right = rect.right() - 10.0;
+        let track_mid = f32::midpoint(track_left, track_right);
+        let track_half = (track_right - track_left) * 0.5;
+        let cy = rect.center().y;
+
+        // Subtle scale ticks at -50, -25, +25, +50
+        for frac in [-1.0_f32, -0.5, 0.5, 1.0] {
+            let x = track_mid + frac * track_half;
+            p.line_segment(
+                [egui::pos2(x, cy - 2.0), egui::pos2(x, cy + 2.0)],
+                Stroke::new(1.0_f32, Color32::from_rgb(96, 102, 114)),
+            );
+        }
+        // Clear center target ring + top/bottom notch so dead-center is unmistakable
+        p.line_segment(
+            [
+                egui::pos2(track_mid, cy - 7.0),
+                egui::pos2(track_mid, cy - 4.5),
+            ],
+            Stroke::new(1.2_f32, Color32::from_rgb(160, 166, 178)),
+        );
+        p.line_segment(
+            [
+                egui::pos2(track_mid, cy + 4.5),
+                egui::pos2(track_mid, cy + 7.0),
+            ],
+            Stroke::new(1.2_f32, Color32::from_rgb(160, 166, 178)),
+        );
+        p.circle_filled(
+            egui::pos2(track_mid, cy),
+            4.2,
+            Color32::from_rgb(30, 32, 38),
+        );
+        p.circle_stroke(
+            egui::pos2(track_mid, cy),
+            4.2,
+            Stroke::new(
+                1.2_f32,
+                if readout.is_some_and(|r| r.4) {
+                    ACCENT_GREEN
+                } else {
+                    Color32::from_rgb(148, 154, 166)
+                },
+            ),
+        );
+
+        // Live sliding pitch indicator dot (always visible, including right inside center ring)
+        if let Some((_, _, _, smooth_cents, in_tune)) = readout {
+            let norm = (smooth_cents / 50.0).clamp(-1.0, 1.0);
+            let dot_x = track_mid + norm * track_half;
+            let dot_color = if in_tune {
+                ACCENT_GREEN
+            } else if smooth_cents.abs() <= 10.0 {
+                ACCENT_AMBER
+            } else {
+                Color32::from_rgb(240, 244, 250)
+            };
+            p.circle_filled(egui::pos2(dot_x, cy), 3.4, dot_color);
+        }
+
+        if resp
+            .on_hover_text("Live Tuner — click to open Tuner window")
+            .clicked()
+        {
+            self.show_tuner_window = !self.show_tuner_window;
+            if !self.show_tuner_window {
+                self.set_tuner_mute(false);
+            }
+            self.sync_tuner_active();
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Floating NeuralDSP-style chromatic tuner window with custom header, horizontal gauge, mode toggle, live switch, and A4 calibration"
+    )]
+    fn render_tuner_window(&mut self, ctx: &egui::Context) {
+        if !self.show_tuner_window {
+            return;
+        }
+
+        let mut close_requested = false;
+        let mut toggle_mute = false;
+
+        egui::Window::new("Tuner")
+            .id(egui::Id::new("qc_tuner_window"))
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .fixed_size(Vec2::new(500.0, 268.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(28, 29, 32))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 58, 64)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(0)),
+            )
+            .show(ctx, |ui| {
+                // Header bar: "Tuner" on left, Mute speaker + Close X on right
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Tuner")
+                                    .size(14.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                // Close button
+                                let (x_rect, x_resp) =
+                                    ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+                                let x_col = if x_resp.hovered() {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_SECONDARY
+                                };
+                                let c = x_rect.center();
+                                let d = 5.0;
+                                ui.painter().line_segment(
+                                    [egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)],
+                                    Stroke::new(1.4_f32, x_col),
+                                );
+                                ui.painter().line_segment(
+                                    [egui::pos2(c.x + d, c.y - d), egui::pos2(c.x - d, c.y + d)],
+                                    Stroke::new(1.4_f32, x_col),
+                                );
+                                if x_resp.on_hover_text("Close Tuner").clicked() {
+                                    close_requested = true;
+                                }
+
+                                ui.add_space(10.0);
+
+                                // Mute output speaker button
+                                let (spk_rect, spk_resp) =
+                                    ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
+                                let spk_col = if self.tuner_mute {
+                                    ACCENT_RED
+                                } else if spk_resp.hovered() {
+                                    TEXT_PRIMARY
+                                } else {
+                                    TEXT_SECONDARY
+                                };
+                                let sc = spk_rect.center();
+                                // Speaker body + cone
+                                let pts = vec![
+                                    egui::pos2(sc.x - 6.0, sc.y - 2.5),
+                                    egui::pos2(sc.x - 2.5, sc.y - 2.5),
+                                    egui::pos2(sc.x + 2.0, sc.y - 6.0),
+                                    egui::pos2(sc.x + 2.0, sc.y + 6.0),
+                                    egui::pos2(sc.x - 2.5, sc.y + 2.5),
+                                    egui::pos2(sc.x - 6.0, sc.y + 2.5),
+                                ];
+                                ui.painter().add(egui::Shape::closed_line(
+                                    pts,
+                                    Stroke::new(1.3_f32, spk_col),
+                                ));
+                                if self.tuner_mute {
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(sc.x - 7.0, sc.y - 7.0),
+                                            egui::pos2(sc.x + 7.0, sc.y + 7.0),
+                                        ],
+                                        Stroke::new(1.5_f32, ACCENT_RED),
+                                    );
+                                } else {
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(sc.x + 5.0, sc.y - 3.0),
+                                            egui::pos2(sc.x + 5.0, sc.y + 3.0),
+                                        ],
+                                        Stroke::new(1.2_f32, spk_col),
+                                    );
+                                }
+                                if spk_resp
+                                    .on_hover_text(if self.tuner_mute {
+                                        "Unmute rig output"
+                                    } else {
+                                        "Mute rig output while tuning"
+                                    })
+                                    .clicked()
+                                {
+                                    toggle_mute = true;
+                                }
+                            });
+                        });
+                    });
+
+                // Divider line under header
+                let div_rect = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
+                ui.painter().line_segment(
+                    [div_rect.left_center(), div_rect.right_center()],
+                    Stroke::new(1.0_f32, Color32::from_rgb(16, 17, 19)),
+                );
+
+                // Center tuning stage
+                let stage_size = Vec2::new(ui.available_width(), 168.0);
+                let (stage_rect, _) = ui.allocate_exact_size(stage_size, Sense::hover());
+                let p = ui.painter();
+                let pad_x = 24.0;
+                let track_left = stage_rect.left() + pad_x;
+                let track_right = stage_rect.right() - pad_x;
+                let track_mid = stage_rect.center().x;
+                let track_y = stage_rect.center().y - 2.0;
+                let circle_r = 35.0;
+
+                // -50 / +50 scale labels
+                p.text(
+                    egui::pos2(track_left, stage_rect.top() + 20.0),
+                    egui::Align2::LEFT_CENTER,
+                    if self.tuner_mode_hz { "-Hz" } else { "-50" },
+                    egui::FontId::proportional(11.5),
+                    TEXT_MUTED,
+                );
+                p.text(
+                    egui::pos2(track_right, stage_rect.top() + 20.0),
+                    egui::Align2::RIGHT_CENTER,
+                    if self.tuner_mode_hz { "+Hz" } else { "+50" },
+                    egui::FontId::proportional(11.5),
+                    TEXT_MUTED,
+                );
+
+                // Horizontal reference line (left and right of center circle) + fixed center notches
+                p.line_segment(
+                    [
+                        egui::pos2(track_left, track_y),
+                        egui::pos2(track_mid - circle_r, track_y),
+                    ],
+                    Stroke::new(1.5_f32, Color32::from_rgb(175, 180, 190)),
+                );
+                p.line_segment(
+                    [
+                        egui::pos2(track_mid + circle_r, track_y),
+                        egui::pos2(track_right, track_y),
+                    ],
+                    Stroke::new(1.5_f32, Color32::from_rgb(175, 180, 190)),
+                );
+                p.line_segment(
+                    [
+                        egui::pos2(track_mid, track_y - circle_r - 12.0),
+                        egui::pos2(track_mid, track_y - circle_r - 3.0),
+                    ],
+                    Stroke::new(1.5_f32, Color32::from_rgb(130, 136, 148)),
+                );
+                p.line_segment(
+                    [
+                        egui::pos2(track_mid, track_y + circle_r + 3.0),
+                        egui::pos2(track_mid, track_y + circle_r + 12.0),
+                    ],
+                    Stroke::new(1.5_f32, Color32::from_rgb(130, 136, 148)),
+                );
+
+                let readout = self.active_tuner_readout();
+
+                // Center note circle
+                let (ring_color, fill_color, note_text, sub_text) = match readout {
+                    Some((name, freq, target_hz, smooth_cents, in_tune)) => {
+                        let ring = if in_tune {
+                            ACCENT_GREEN
+                        } else if smooth_cents.abs() <= 10.0 {
+                            ACCENT_AMBER
+                        } else {
+                            Color32::from_rgb(230, 232, 238)
+                        };
+                        let fill = if in_tune {
+                            Color32::from_rgb(16, 46, 30)
+                        } else {
+                            Color32::from_rgb(18, 19, 22)
+                        };
+                        let sub = if self.tuner_mode_hz {
+                            let diff = freq - target_hz;
+                            format!("{freq:.1} Hz ({diff:+.1} Hz)")
+                        } else {
+                            format!("{smooth_cents:+.1} cents")
+                        };
+                        (ring, fill, name, sub)
+                    }
+                    None => (
+                        Color32::from_rgb(220, 222, 228),
+                        Color32::from_rgb(18, 19, 22),
+                        "",
+                        if self.status.running {
+                            "Play a string".to_string()
+                        } else {
+                            "Start audio to tune".to_string()
+                        },
+                    ),
+                };
+
+                p.circle_filled(egui::pos2(track_mid, track_y), circle_r, fill_color);
+                p.circle_stroke(
+                    egui::pos2(track_mid, track_y),
+                    circle_r,
+                    Stroke::new(2.0_f32, ring_color),
+                );
+
+                // High-contrast sliding cursor: always visible across -50..+50 including inside the center circle
+                if let Some((_, _, _, smooth_cents, in_tune)) = readout {
+                    let norm = (smooth_cents / 50.0).clamp(-1.0, 1.0);
+                    let marker_x = track_mid + norm * ((track_right - track_left) * 0.5);
+                    let col = if in_tune {
+                        ACCENT_GREEN
+                    } else if smooth_cents.abs() <= 10.0 {
+                        ACCENT_AMBER
+                    } else {
+                        Color32::from_rgb(245, 248, 255)
+                    };
+                    let dx = (marker_x - track_mid).abs();
+                    if dx > circle_r {
+                        p.line_segment(
+                            [
+                                egui::pos2(marker_x, track_y - 22.0),
+                                egui::pos2(marker_x, track_y + 22.0),
+                            ],
+                            Stroke::new(3.0_f32, col),
+                        );
+                        p.circle_filled(egui::pos2(marker_x, track_y), 5.5, col);
+                    } else {
+                        let rim_dy = (circle_r * circle_r - dx * dx).max(0.0).sqrt();
+                        p.line_segment(
+                            [
+                                egui::pos2(marker_x, track_y - circle_r - 18.0),
+                                egui::pos2(marker_x, track_y - rim_dy + 3.0),
+                            ],
+                            Stroke::new(3.0_f32, col),
+                        );
+                        p.line_segment(
+                            [
+                                egui::pos2(marker_x, track_y + rim_dy - 3.0),
+                                egui::pos2(marker_x, track_y + circle_r + 18.0),
+                            ],
+                            Stroke::new(3.0_f32, col),
+                        );
+                        p.circle_filled(egui::pos2(marker_x, track_y - rim_dy), 4.0, col);
+                        p.circle_filled(egui::pos2(marker_x, track_y + rim_dy), 4.0, col);
+                    }
+                }
+
+                if !note_text.is_empty() {
+                    p.text(
+                        egui::pos2(track_mid, track_y),
+                        egui::Align2::CENTER_CENTER,
+                        note_text,
+                        egui::FontId::proportional(24.0),
+                        ring_color,
+                    );
+                }
+                p.text(
+                    egui::pos2(track_mid, track_y + circle_r + 24.0),
+                    egui::Align2::CENTER_CENTER,
+                    sub_text,
+                    egui::FontId::monospace(11.0),
+                    if readout.is_some_and(|r| r.4) {
+                        ACCENT_GREEN
+                    } else {
+                        TEXT_MUTED
+                    },
+                );
+
+                // Bottom controls row: [Cents | Hz]    [o Live Tuner]    [440.0]
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(20, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            // Segmented Cents | Hz control
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(20, 21, 24))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::same(2))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    let seg = |ui: &mut Ui, label: &str, active: bool| -> bool {
+                                        let btn = egui::Button::new(
+                                            RichText::new(label).size(11.5).strong().color(
+                                                if active { TEXT_PRIMARY } else { TEXT_MUTED },
+                                            ),
+                                        )
+                                        .fill(if active {
+                                            Color32::from_rgb(44, 46, 52)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(Vec2::new(46.0, 22.0));
+                                        ui.add(btn).clicked()
+                                    };
+                                    if seg(ui, "Cents", !self.tuner_mode_hz) {
+                                        self.tuner_mode_hz = false;
+                                    }
+                                    if seg(ui, "Hz", self.tuner_mode_hz) {
+                                        self.tuner_mode_hz = true;
+                                    }
+                                });
+
+                            ui.add_space(76.0);
+
+                            // Live Tuner pill switch
+                            let (sw_rect, sw_resp) =
+                                ui.allocate_exact_size(Vec2::new(34.0, 18.0), Sense::click());
+                            let on = self.live_tuner_enabled;
+                            let track_col = if on {
+                                Color32::from_rgb(44, 156, 98)
+                            } else {
+                                Color32::from_rgb(16, 17, 20)
+                            };
+                            ui.painter().rect_filled(sw_rect, 9.0, track_col);
+                            ui.painter().rect_stroke(
+                                sw_rect,
+                                9.0,
+                                Stroke::new(1.0_f32, Color32::from_rgb(66, 70, 78)),
+                                egui::StrokeKind::Inside,
+                            );
+                            let knob_x = if on {
+                                sw_rect.right() - 9.0
+                            } else {
+                                sw_rect.left() + 9.0
+                            };
+                            ui.painter().circle_filled(
+                                egui::pos2(knob_x, sw_rect.center().y),
+                                6.5,
+                                if on {
+                                    TEXT_PRIMARY
+                                } else {
+                                    Color32::from_rgb(156, 160, 168)
+                                },
+                            );
+                            if sw_resp.clicked() {
+                                self.live_tuner_enabled = !self.live_tuner_enabled;
+                                self.sync_tuner_active();
+                            }
+                            ui.add_space(4.0);
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new("Live Tuner")
+                                            .size(12.0)
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .clicked()
+                            {
+                                self.live_tuner_enabled = !self.live_tuner_enabled;
+                                self.sync_tuner_active();
+                            }
+
+                            // Right: A4 reference frequency (440.0 Hz)
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_sized(
+                                    Vec2::new(66.0, 24.0),
+                                    egui::DragValue::new(&mut self.tuner_a4_hz)
+                                        .range(415.0..=466.0)
+                                        .speed(0.2)
+                                        .fixed_decimals(1),
+                                )
+                                .on_hover_text("A4 reference pitch (Hz)");
+                            });
+                        });
+                    });
+            });
+
+        if toggle_mute {
+            self.set_tuner_mute(!self.tuner_mute);
+        }
+        if close_requested {
+            self.show_tuner_window = false;
+            self.set_tuner_mute(false);
+            self.sync_tuner_active();
         }
     }
 
@@ -1466,8 +2417,14 @@ impl RigApp {
         ui.label(RichText::new(desc).monospace().size(11.0).color(TEXT_MUTED));
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Pedal inspector deck including BPM-sync note-duration controls for time/LFO pedals"
+    )]
     fn render_pedal_deck(&mut self, ui: &mut Ui, pedal_id: u64) {
         let mut pending: Option<GridAction> = None;
+        let master_bpm = self.metronome.bpm;
+        let master_ts = self.metronome.time_sig;
 
         let Some(ChainBlock::Pedal(slot)) = self.chain.iter_mut().find(|b| b.id() == pedal_id)
         else {
@@ -1475,6 +2432,9 @@ impl RigApp {
             return;
         };
         let def = find_pedal_def(&slot.kind);
+        let sync_meta = pedal_sync_meta(&slot.kind);
+        let mut is_synced =
+            sync_meta.is_some() && slot.params.get("sync").copied().unwrap_or(0.0) >= 0.5;
 
         ui.horizontal(|ui| {
             led_dot(ui, slot.enabled, def.tile_accent(), 4.5);
@@ -1496,6 +2456,27 @@ impl RigApp {
                     PedalPosition::Post => ACCENT_CYAN,
                 }),
             );
+
+            if let Some((_, default_div)) = sync_meta {
+                ui.add_space(6.0);
+                if toggle_pill(
+                    ui,
+                    is_synced,
+                    if is_synced { "BPM SYNC" } else { "FREE" },
+                    ACCENT_CYAN,
+                )
+                .on_hover_text("Toggle between free ms/Hz and master BPM note-duration sync")
+                .clicked()
+                {
+                    is_synced = !is_synced;
+                    slot.params
+                        .insert("sync".to_string(), if is_synced { 1.0 } else { 0.0 });
+                    slot.params
+                        .entry("syncDiv".to_string())
+                        .or_insert(default_div.as_index() as f64);
+                    self.pedals_dirty = true;
+                }
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Remove").clicked() {
@@ -1538,6 +2519,86 @@ impl RigApp {
                 ..KnobStyle::default()
             };
             for knob in def.knobs {
+                if is_synced
+                    && let Some((sync_key, default_div)) = sync_meta
+                    && knob.key == sync_key
+                {
+                    let div_entry = slot
+                        .params
+                        .entry("syncDiv".to_string())
+                        .or_insert(default_div.as_index() as f64);
+                    let mut idx_f = div_entry
+                        .round()
+                        .clamp(0.0, (NoteDuration::ALL.len() - 1) as f64);
+                    let cur_dur = NoteDuration::from_index(idx_f as usize);
+                    let sync_style = KnobStyle {
+                        accent: if slot.enabled {
+                            ACCENT_CYAN
+                        } else {
+                            TEXT_MUTED
+                        },
+                        ..style
+                    };
+                    if rotary_knob(
+                        ui,
+                        ("pedal_sync_div", pedal_id, knob.key),
+                        "SYNC",
+                        &mut idx_f,
+                        0.0,
+                        (NoteDuration::ALL.len() - 1) as f64,
+                        default_div.as_index() as f64,
+                        cur_dur.label(),
+                        &sync_style,
+                    )
+                    .changed()
+                    {
+                        *div_entry = idx_f.round();
+                        self.pedals_dirty = true;
+                    }
+
+                    let active_dur = NoteDuration::from_index(div_entry.round().max(0.0) as usize);
+                    ui.vertical(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("NOTE VALUE")
+                                .monospace()
+                                .size(9.5)
+                                .color(TEXT_MUTED),
+                        );
+                        let mut selected = active_dur;
+                        egui::ComboBox::from_id_salt(("pedal_sync_combo", pedal_id))
+                            .width(86.0)
+                            .selected_text(selected.label())
+                            .show_ui(ui, |ui| {
+                                for &dur in NoteDuration::ALL {
+                                    if ui
+                                        .selectable_value(&mut selected, dur, dur.label())
+                                        .changed()
+                                    {
+                                        *div_entry = dur.as_index() as f64;
+                                        self.pedals_dirty = true;
+                                    }
+                                }
+                            });
+                        let readout = if slot.kind == "delay" {
+                            format!(
+                                "{:.0} ms",
+                                active_dur.seconds(master_bpm, master_ts) * 1000.0
+                            )
+                        } else {
+                            format!("{:.2} Hz", active_dur.hz(master_bpm, master_ts))
+                        };
+                        ui.label(
+                            RichText::new(format!("{readout} @ {master_bpm:.0} BPM"))
+                                .monospace()
+                                .size(10.0)
+                                .color(ACCENT_CYAN),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    continue;
+                }
+
                 let entry = slot
                     .params
                     .entry(knob.key.to_string())
