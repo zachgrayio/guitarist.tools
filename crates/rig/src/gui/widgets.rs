@@ -593,6 +593,53 @@ pub fn input_meter_bar(ui: &mut Ui, peak_linear: f32, width: f32, height: f32) {
     }
 }
 
+/// Segmented real-time DSP CPU% meter matching `input_meter_bar` styling, with peak-hold tick.
+pub fn dsp_cpu_meter_bar(ui: &mut Ui, cpu_pct: f32, peak_pct: f32, width: f32, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(8, 9, 12));
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, BORDER_DIM),
+        StrokeKind::Inside,
+    );
+
+    let norm = (cpu_pct / 100.0).clamp(0.0, 1.0);
+    let peak_norm = (peak_pct / 100.0).clamp(0.0, 1.0);
+    let segments = 12usize;
+    let lit = (norm * segments as f32).round() as usize;
+    let peak_idx = if peak_pct > 1.0 {
+        Some(((peak_norm * (segments - 1) as f32).round() as usize).min(segments - 1))
+    } else {
+        None
+    };
+
+    let inner = rect.shrink(2.0);
+    let seg_w = (inner.width() - (segments - 1) as f32 * 1.5) / segments as f32;
+
+    for i in 0..segments {
+        let x0 = inner.left() + i as f32 * (seg_w + 1.5);
+        let seg = Rect::from_min_size(Pos2::new(x0, inner.top()), Vec2::new(seg_w, inner.height()));
+        let active_col = if i >= segments - 2 {
+            ACCENT_RED
+        } else if i >= segments - 5 {
+            ACCENT_AMBER
+        } else {
+            ACCENT_GREEN
+        };
+        let col = if i < lit || peak_idx == Some(i) {
+            active_col
+        } else {
+            Color32::from_rgb(22, 24, 31)
+        };
+        p.rect_filled(seg, CornerRadius::same(1), col);
+    }
+}
+
 fn paint_tile_icon(p: &egui::Painter, c: Pos2, icon: TileIcon, col: Color32) {
     let s = Stroke::new(1.3_f32, col);
     match icon {

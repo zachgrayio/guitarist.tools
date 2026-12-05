@@ -55,17 +55,18 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, session: &RigSession) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Min(9),
-            Constraint::Length(1), // Metronome + Live Tuner transport bar
-            Constraint::Length(inspector_h),
-            Constraint::Length(1),
+            Constraint::Length(3),           // Top bar (aligned with egui)
+            Constraint::Min(9),              // Wrapping signal grid (IN + 32 slots + OUT)
+            Constraint::Length(inspector_h), // Bottom Inspector deck
+            Constraint::Length(1),           // Metronome & Live Tuner transport bar (very bottom)
         ])
         .split(area);
 
     app.cell_hits.clear();
     app.knob_hits.clear();
     app.param_hits.clear();
+    app.hits.btn_grid_in = Rect::default();
+    app.hits.btn_grid_out = Rect::default();
     app.modal_area = Rect::default();
     app.modal_row_hits.clear();
     app.modal_tab_hits.clear();
@@ -73,15 +74,16 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, session: &RigSession) {
 
     render_header(frame, chunks[0], app, session);
     render_wrapping_grid(frame, chunks[1], app, session);
-    render_transport_bar(frame, chunks[2], app, session);
-    render_inspector(frame, chunks[3], app, session);
-    render_footer(frame, chunks[4], app, session);
+    render_inspector(frame, chunks[2], app, session);
+    render_transport_bar(frame, chunks[3], app, session);
 
     match app.modal {
         ModalOverlay::None => {}
         ModalOverlay::AddPedal => render_add_pedal_modal(frame, area, app),
         ModalOverlay::AudioSettings => render_audio_modal(frame, area, app, session),
         ModalOverlay::Tuner => render_tuner_modal(frame, area, app, session),
+        ModalOverlay::Presets => render_presets_modal(frame, area, app, session),
+        ModalOverlay::Help => render_help_modal(frame, area, app),
     }
 }
 
@@ -124,45 +126,47 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &
         Color::Rgb(127, 29, 29)
     };
 
-    let meter_bar = make_peak_bar(session.peak_smoothed, 12);
-    let cpu_col = if app.cpu_smoothed >= 80.0 {
+    let meter_bar = make_peak_bar(session.peak_smoothed, 10);
+    let cpu_col = if session.cpu_smoothed >= 80.0 {
         ACCENT_RED
-    } else if app.cpu_smoothed >= 50.0 {
+    } else if session.cpu_smoothed >= 50.0 {
         ACCENT_AMBER
-    } else {
+    } else if session.status.running {
         ACCENT_GREEN
-    };
-    let cpu_bar = make_cpu_bar(app.cpu_smoothed, 8);
-    let cpu_text = if session.status.running {
-        format!(
-            "DSP {:4.1}% (pk {:4.1}%)",
-            app.cpu_smoothed, app.cpu_peak_hold
-        )
     } else {
-        "DSP  0.0%".to_string()
+        TEXT_MUTED
     };
+    let cpu_bar = make_cpu_bar(session.cpu_smoothed, 6);
+    let cpu_text = format!("DSP {:4.1}%", session.cpu_smoothed);
+    let preset_txt = format!(" {} ▾ ", truncate(&session.preset_name, 18));
 
     let telemetry = if session.status.running {
         let sr = f64::from(session.status.sample_rate.max(48_000));
         let buf_ms = f64::from(session.status.buffer_frames) / sr * 1000.0;
         format!(
-            "{}kHz {}smp {:.1}ms ur:{}",
+            "{}kHz {}smp {:.1}ms",
             session.status.sample_rate / 1000,
             session.status.buffer_frames,
             buf_ms,
-            session.status.underruns
         )
     } else {
-        format!(
-            "{} │ {}smp",
-            session.selected_driver.to_uppercase(),
-            session.buffer_frames
-        )
+        "STANDBY".to_string()
     };
 
+    let vol_pct = session.params.volume * 100.0;
+    let vol_norm = (f64::from(session.params.volume) / 1.5).clamp(0.0, 1.0);
+    let vol_col = if vol_pct > 100.5 {
+        ACCENT_AMBER
+    } else {
+        ACCENT_CYAN
+    };
+    let vol_slider_w = 10usize;
+    let vol_lbl = format!(" {vol_pct:3.0}% ");
+
     let zoom_label = format!(" {} ", app.zoom.label());
+    let add_btn = " [a]+ ";
     let audio_btn = " [s] Audio ";
-    let add_btn = " [a] +Pedal ";
+    let help_btn = " [h] Help ";
 
     let mut x = inner.x;
     let pw = power_txt.chars().count() as u16;
@@ -174,12 +178,32 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &
     } else {
         let mw = mute_txt.chars().count() as u16;
         app.hits.btn_mute = Rect::new(x, inner.y, mw, 1);
+        x += mw + 1;
     }
 
-    let right_w =
-        (3 + zoom_label.chars().count() + 3 + 1 + add_btn.len() + 1 + audio_btn.len()) as u16;
+    // Track x up to Preset button so it's clickable
+    let before_preset = 3 + 10 + 3 + 8 + 1 + cpu_text.chars().count() + 3;
+    let preset_x = x + before_preset as u16;
+    let preset_w = preset_txt.chars().count() as u16;
+    app.hits.btn_preset = Rect::new(preset_x, inner.y, preset_w, 1);
+
+    let right_w = (4
+        + vol_slider_w
+        + vol_lbl.chars().count()
+        + 3
+        + zoom_label.chars().count()
+        + 3
+        + 1
+        + add_btn.len()
+        + 1
+        + audio_btn.len()
+        + 1
+        + help_btn.len()) as u16;
     let rx = inner.x + inner.width.saturating_sub(right_w);
     let mut cx = rx;
+    cx += 4; // "OUT "
+    app.hits.btn_master_vol = Rect::new(cx, inner.y, vol_slider_w as u16, 1);
+    cx += (vol_slider_w + vol_lbl.chars().count()) as u16;
     app.hits.btn_zoom_out = Rect::new(cx, inner.y, 3, 1);
     cx += 3 + zoom_label.chars().count() as u16;
     app.hits.btn_zoom_in = Rect::new(cx, inner.y, 3, 1);
@@ -187,6 +211,8 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &
     app.hits.btn_add = Rect::new(cx, inner.y, add_btn.len() as u16, 1);
     cx += add_btn.len() as u16 + 1;
     app.hits.btn_audio = Rect::new(cx, inner.y, audio_btn.len() as u16, 1);
+    cx += audio_btn.len() as u16 + 1;
+    app.hits.btn_help = Rect::new(cx, inner.y, help_btn.len() as u16, 1);
 
     let mut left_spans = vec![
         Span::styled(
@@ -218,6 +244,14 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &
         Style::default().fg(cpu_col).add_modifier(Modifier::BOLD),
     ));
     left_spans.push(Span::styled(" │ ", Style::default().fg(BORDER_DIM)));
+    left_spans.push(Span::styled(
+        preset_txt,
+        Style::default()
+            .fg(TEXT_PRIMARY)
+            .bg(BG_TILE)
+            .add_modifier(Modifier::BOLD),
+    ));
+    left_spans.push(Span::styled(" │ ", Style::default().fg(BORDER_DIM)));
     left_spans.push(Span::styled(telemetry, Style::default().fg(TEXT_MUTED)));
 
     let left_w = inner.width.saturating_sub(right_w + 1);
@@ -226,7 +260,10 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &
         Rect::new(inner.x, inner.y, left_w, 1),
     );
 
-    let right_spans = vec![
+    let mut right_spans = vec![Span::styled("OUT ", Style::default().fg(TEXT_MUTED))];
+    right_spans.extend(make_slider_spans(vol_norm, vol_slider_w, vol_col));
+    right_spans.extend([
+        Span::styled(vol_lbl, Style::default().fg(vol_col)),
         Span::styled("[-]", Style::default().fg(ACCENT_CYAN).bg(BG_TILE)),
         Span::styled(
             zoom_label,
@@ -251,7 +288,15 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &
                 .bg(BG_TILE)
                 .add_modifier(Modifier::BOLD),
         ),
-    ];
+        Span::raw(" "),
+        Span::styled(
+            help_btn,
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .bg(BG_TILE)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
     frame.render_widget(
         Paragraph::new(Line::from(right_spans)),
         Rect::new(rx, inner.y, right_w.min(inner.width), 1),
@@ -478,6 +523,10 @@ fn build_live_tuner_spans(session: &RigSession) -> (Vec<Span<'static>>, u16) {
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Wrapping signal grid inside ScrollView with IN/OUT endpoints, tiles, wires, and hitboxes"
+)]
 fn render_wrapping_grid(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &RigSession) {
     let focused = app.focus == FocusPane::Grid;
     let title = if let Some(src) = app.dragging_from {
@@ -519,10 +568,11 @@ fn render_wrapping_grid(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, ses
     let gap_y = 1u16;
     let step_x = raw_w + gap_x;
 
+    let total_cells = GRID_SLOTS + 2; // IN endpoint + 32 slots + OUT endpoint
     let cols = ((usize::from(avail_w) + usize::from(gap_x)) / usize::from(step_x)).clamp(1, 8);
     app.grid_cols = cols;
     let tile_w = ((avail_w.saturating_sub((cols as u16 - 1) * gap_x)) / cols as u16).max(10);
-    let rows = GRID_SLOTS.div_ceil(cols);
+    let rows = total_cells.div_ceil(cols);
 
     let content_w = avail_w;
     let content_h = (rows as u16) * (tile_h + gap_y);
@@ -533,27 +583,46 @@ fn render_wrapping_grid(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, ses
     let scroll_off = app.scroll_state.offset();
     let buf = scroll_view.buf_mut();
 
-    for slot_idx in 0..GRID_SLOTS {
-        let r = slot_idx / cols;
-        let c = slot_idx % cols;
+    for cell_idx in 0..total_cells {
+        let r = cell_idx / cols;
+        let c = cell_idx % cols;
         let vx = c as u16 * (tile_w + gap_x);
         let vy = r as u16 * (tile_h + gap_y);
         let v_rect = Rect::new(vx, vy, tile_w, tile_h);
 
-        let selected = slot_idx == app.cursor;
-        let drag_src = app.dragging_from == Some(slot_idx);
-        let drag_dst = app.drag_hover == Some(slot_idx) && app.dragging_from.is_some();
+        let local_knobs = if cell_idx == 0 {
+            let sub = format!("CH {}", session.input_channel + 1);
+            render_endpoint_tile(buf, v_rect, "IN", &sub, ACCENT_AMBER);
+            Vec::new()
+        } else if cell_idx == total_cells - 1 {
+            let sub = format!(
+                "OUT {}-{}",
+                session.output_pair * 2 + 1,
+                session.output_pair * 2 + 2
+            );
+            render_endpoint_tile(buf, v_rect, "OUT", &sub, ACCENT_GREEN);
+            Vec::new()
+        } else {
+            let slot_idx = cell_idx - 1;
+            let selected = slot_idx == app.cursor;
+            let drag_src = app.dragging_from == Some(slot_idx);
+            let drag_dst = app.drag_hover == Some(slot_idx) && app.dragging_from.is_some();
+            render_tile_into_buffer(
+                buf, v_rect, app, session, slot_idx, selected, drag_src, drag_dst,
+            )
+        };
 
-        let local_knobs = render_tile_into_buffer(
-            buf, v_rect, app, session, slot_idx, selected, drag_src, drag_dst,
-        );
-
-        if c + 1 < cols && slot_idx + 1 < GRID_SLOTS {
+        if c + 1 < cols && cell_idx + 1 < total_cells {
             let wire_x = vx + tile_w;
             let wire_y = vy + tile_h / 2;
             if let Some(cell) = buf.cell_mut((wire_x, wire_y)) {
-                let active_wire =
-                    app.slots[slot_idx].is_some() && app.slots[slot_idx + 1].is_some();
+                let active_wire = if cell_idx == 0 {
+                    app.slots[0].is_some()
+                } else if cell_idx == total_cells - 2 {
+                    app.slots[GRID_SLOTS - 1].is_some()
+                } else {
+                    app.slots[cell_idx - 1].is_some() && app.slots[cell_idx].is_some()
+                };
                 cell.set_char('─')
                     .set_fg(if active_wire { ACCENT_CYAN } else { BORDER_DIM });
             }
@@ -564,29 +633,68 @@ fn render_wrapping_grid(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, ses
             let clip_top = scroll_off.y.saturating_sub(vy);
             let vis_h = (tile_h - clip_top).min(inner.height.saturating_sub(sy_top));
             if vis_h > 0 {
-                app.cell_hits.push(CellHit {
-                    slot_idx,
-                    rect: Rect::new(inner.x + vx, inner.y + sy_top, tile_w, vis_h),
-                });
-            }
-            for (param_idx, kr) in local_knobs {
-                if kr.y >= scroll_off.y && (kr.y - scroll_off.y) + kr.height <= inner.height {
-                    app.knob_hits.push(GridKnobHit {
-                        slot_idx,
-                        param_idx,
-                        rect: Rect::new(
-                            inner.x + kr.x,
-                            inner.y + (kr.y - scroll_off.y),
-                            kr.width,
-                            kr.height,
-                        ),
+                let screen_rect = Rect::new(inner.x + vx, inner.y + sy_top, tile_w, vis_h);
+                if cell_idx == 0 {
+                    app.hits.btn_grid_in = screen_rect;
+                } else if cell_idx == total_cells - 1 {
+                    app.hits.btn_grid_out = screen_rect;
+                } else {
+                    app.cell_hits.push(CellHit {
+                        slot_idx: cell_idx - 1,
+                        rect: screen_rect,
                     });
+                }
+            }
+            if cell_idx > 0 && cell_idx < total_cells - 1 {
+                let slot_idx = cell_idx - 1;
+                for (param_idx, kr) in local_knobs {
+                    if kr.y >= scroll_off.y && (kr.y - scroll_off.y) + kr.height <= inner.height {
+                        app.knob_hits.push(GridKnobHit {
+                            slot_idx,
+                            param_idx,
+                            rect: Rect::new(
+                                inner.x + kr.x,
+                                inner.y + (kr.y - scroll_off.y),
+                                kr.width,
+                                kr.height,
+                            ),
+                        });
+                    }
                 }
             }
         }
     }
 
     frame.render_stateful_widget(scroll_view, inner, &mut app.scroll_state);
+}
+
+fn render_endpoint_tile(buf: &mut Buffer, rect: Rect, title: &str, subtitle: &str, accent: Color) {
+    let block = Block::default()
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            " Click: Audio ",
+            Style::default().fg(TEXT_MUTED),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(accent))
+        .style(Style::default().bg(BG_PANEL));
+    let inner = block.inner(rect);
+    block.render(rect, buf);
+    if inner.height >= 1 {
+        let y = inner.y + inner.height / 2;
+        Paragraph::new(Line::from(Span::styled(
+            subtitle,
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .alignment(Alignment::Center)
+        .render(Rect::new(inner.x, y, inner.width, 1), buf);
+    }
 }
 
 #[expect(
@@ -1057,6 +1165,12 @@ fn build_inspector_rows(app: &TuiApp, session: &RigSession) -> Vec<InspectorRow>
                 norm: None,
                 accent: ACCENT_AMBER,
             },
+            InspectorRow {
+                label: "Load .nam".to_string(),
+                value_text: "Browse...".to_string(),
+                norm: None,
+                accent: ACCENT_CYAN,
+            },
         ],
         Some(ChainBlock::CabIr) => vec![
             InspectorRow {
@@ -1075,6 +1189,12 @@ fn build_inspector_rows(app: &TuiApp, session: &RigSession) -> Vec<InspectorRow>
                 .to_string(),
                 norm: None,
                 accent: ACCENT_CAB,
+            },
+            InspectorRow {
+                label: "Load .wav".to_string(),
+                value_text: "Browse...".to_string(),
+                norm: None,
+                accent: ACCENT_CYAN,
             },
         ],
         Some(ChainBlock::Pedal(slot)) => {
@@ -1127,38 +1247,6 @@ fn build_inspector_rows(app: &TuiApp, session: &RigSession) -> Vec<InspectorRow>
         }
         None => Vec::new(),
     }
-}
-
-fn render_footer(frame: &mut Frame<'_>, area: Rect, _app: &TuiApp, session: &RigSession) {
-    let msg = session.last_error.as_ref().map_or_else(
-        || {
-            if let Some((ref toast, t)) = session.toast
-                && t.elapsed().as_secs() < 4
-            {
-                Span::styled(
-                    format!(" {toast} "),
-                    Style::default()
-                        .fg(ACCENT_GREEN)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::styled(
-                    " p:Audio │ m:Metro │ b:Tap │ [/]:BPM │ t:Tuner │ a:+Pedal │ Space:Bypass │ Drag:Move/Faders │ Tab:Inspector │ q:Quit ",
-                    Style::default().fg(TEXT_MUTED),
-                )
-            }
-        },
-        |err| {
-            Span::styled(
-                format!(" ERROR: {err} "),
-                Style::default()
-                    .fg(TEXT_PRIMARY)
-                    .bg(Color::Rgb(127, 29, 29))
-                    .add_modifier(Modifier::BOLD),
-            )
-        },
-    );
-    frame.render_widget(Paragraph::new(Line::from(msg)), area);
 }
 
 #[expect(
@@ -1354,7 +1442,7 @@ fn render_add_pedal_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
 }
 
 fn render_audio_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &RigSession) {
-    let popup = centered_rect(68, 8, area);
+    let popup = centered_rect(68, 10, area);
     app.modal_area = popup;
     frame.render_widget(Clear, popup);
 
@@ -1379,6 +1467,17 @@ fn render_audio_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, sessi
 
     let sr = f64::from(session.status.sample_rate.max(48_000));
     let buf_ms = f64::from(session.buffer_frames) / sr * 1000.0;
+    let in_ch_name = session
+        .status
+        .input_channel_names
+        .get(session.input_channel as usize)
+        .cloned()
+        .unwrap_or_else(|| format!("Channel {}", session.input_channel + 1));
+    let out_pair_name = format!(
+        "Out {}-{}",
+        session.output_pair * 2 + 1,
+        session.output_pair * 2 + 2
+    );
     let items = [
         ("Driver", session.selected_driver.clone()),
         (
@@ -1388,6 +1487,7 @@ fn render_audio_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, sessi
                 .clone()
                 .unwrap_or_else(|| "Auto-detect interface".to_string()),
         ),
+        ("Input Channel", in_ch_name),
         (
             "Output Device",
             session
@@ -1395,6 +1495,7 @@ fn render_audio_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, sessi
                 .clone()
                 .unwrap_or_else(|| "Auto-detect interface".to_string()),
         ),
+        ("Output Pair", out_pair_name),
         (
             "Buffer Size",
             format!("{} samples ({buf_ms:.1} ms)", session.buffer_frames),
@@ -1433,6 +1534,160 @@ fn render_audio_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, sessi
                     }),
             ),
         ]);
+        frame.render_widget(Paragraph::new(line), row_rect);
+    }
+}
+
+fn render_presets_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &RigSession) {
+    let popup = centered_rect(60, 11, area);
+    app.modal_area = popup;
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(Span::styled(
+            format!(" Presets & Files ─ {} ", truncate(&session.preset_name, 26)),
+            Style::default()
+                .fg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            " Click/Enter: select │ Esc/f: close ",
+            Style::default().fg(TEXT_MUTED),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(ACCENT_CYAN))
+        .style(Style::default().bg(BG_PANEL));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let items = [
+        ("Starter Rig", "5153 Modern High-Gain"),
+        ("Starter Rig", "JCM800 Classic Crunch"),
+        ("Starter Rig", "Deluxe Clean + Chorus"),
+        ("Preset File", "Browse Preset JSON..."),
+        ("Preset File", "Save Preset JSON..."),
+        ("Amp Model", "Browse .nam Capture..."),
+        ("Cabinet IR", "Browse .wav / .flac IR..."),
+    ];
+    for (i, (tag, label)) in items.iter().enumerate() {
+        if i as u16 >= inner.height {
+            break;
+        }
+        let row_rect = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+        app.modal_row_hits.push((i, row_rect));
+        let sel = i == app.preset_cursor;
+        let bg = if sel {
+            Color::Rgb(34, 42, 58)
+        } else {
+            BG_PANEL
+        };
+        let pad_len = (inner.width as usize).saturating_sub(18 + label.chars().count());
+        let line = Line::from(vec![
+            Span::styled(
+                format!(" {} {:<13} ", if sel { "▸" } else { " " }, tag),
+                Style::default()
+                    .fg(if sel { ACCENT_CYAN } else { TEXT_MUTED })
+                    .bg(bg),
+            ),
+            Span::styled(
+                format!("{label}{}", " ".repeat(pad_len)),
+                Style::default()
+                    .fg(TEXT_PRIMARY)
+                    .bg(bg)
+                    .add_modifier(if sel {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line), row_rect);
+    }
+}
+
+fn render_help_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
+    let popup = centered_rect(72, 18, area);
+    app.modal_area = popup;
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Keyboard & Mouse Shortcuts ",
+            Style::default()
+                .fg(ACCENT_AMBER)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            " Press h / ? / Esc or click outside to close ",
+            Style::default().fg(TEXT_MUTED),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(ACCENT_AMBER))
+        .style(Style::default().bg(BG_PANEL));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let lines = [
+        ("AUDIO & FILES", ""),
+        ("p", "Start / Stop live audio engine"),
+        ("o", "Mute / Unmute master output"),
+        (
+            "s / Click IN, OUT",
+            "Audio driver, Input Channel & Output Pair",
+        ),
+        (
+            "f / Click Preset",
+            "Starter rigs, Browse/Save JSON, Browse .nam / .wav",
+        ),
+        ("METRONOME & TUNER", ""),
+        ("m", "Start / Stop metronome click"),
+        ("b", "Tap tempo (Beat)"),
+        ("[ / ]  or  { / }", "Adjust BPM by ±1 or ±5"),
+        (
+            "t / Click Tuner",
+            "Open / Close Chromatic Tuner (m inside to Mute)",
+        ),
+        ("GRID & INSPECTOR", ""),
+        (
+            "Arrows / Shift+Arrows",
+            "Navigate grid or move selected block",
+        ),
+        (
+            "Drag tiles / faders",
+            "Reorder blocks or drag vertical rack faders",
+        ),
+        ("Space / Right-click", "Bypass / Engage selected block"),
+        (
+            "a / d / r / Tab",
+            "+Pedal / Delete pedal / Reset knobs / Focus Inspector",
+        ),
+        ("+ / - / 0 / q", "Zoom in / Zoom out / Auto zoom / Quit"),
+    ];
+    for (i, (k, desc)) in lines.iter().enumerate() {
+        if i as u16 >= inner.height {
+            break;
+        }
+        let row_rect = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+        let line = if desc.is_empty() {
+            Line::from(Span::styled(
+                format!(" {k}"),
+                Style::default()
+                    .fg(ACCENT_CYAN)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    format!("  {k:<22} "),
+                    Style::default()
+                        .fg(ACCENT_AMBER)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(*desc, Style::default().fg(TEXT_PRIMARY)),
+            ])
+        };
         frame.render_widget(Paragraph::new(line), row_rect);
     }
 }

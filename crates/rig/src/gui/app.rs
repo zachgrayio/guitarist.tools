@@ -27,8 +27,8 @@ use rig_session::{
 use super::widgets::{
     ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_ELEVATED, BG_SURFACE,
     BORDER_DIM, KnobStyle, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TileIcon, TileSpec,
-    cortex_empty_slot, cortex_endpoint_node, cortex_grid_tile, cortex_wire, input_meter_bar,
-    led_dot, paint_grid_backdrop, rotary_knob, toggle_pill,
+    cortex_empty_slot, cortex_endpoint_node, cortex_grid_tile, cortex_wire, dsp_cpu_meter_bar,
+    input_meter_bar, led_dot, paint_grid_backdrop, rotary_knob, toggle_pill,
 };
 
 const fn rgb(c: Rgb) -> Color32 {
@@ -324,7 +324,31 @@ impl GuiFrame<'_> {
 
                     ui.add_space(4.0);
                     ui.label(RichText::new("IN").monospace().size(10.0).color(TEXT_MUTED));
-                    input_meter_bar(ui, self.peak_smoothed, 128.0, 12.0);
+                    input_meter_bar(ui, self.peak_smoothed, 112.0, 12.0);
+                    ui.separator();
+
+                    let cpu_col = if self.cpu_smoothed >= 80.0 {
+                        ACCENT_RED
+                    } else if self.cpu_smoothed >= 50.0 {
+                        ACCENT_AMBER
+                    } else if self.status.running {
+                        ACCENT_GREEN
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.label(
+                        RichText::new("DSP")
+                            .monospace()
+                            .size(10.0)
+                            .color(TEXT_MUTED),
+                    );
+                    dsp_cpu_meter_bar(ui, self.cpu_smoothed, self.cpu_peak_hold, 68.0, 12.0);
+                    ui.label(
+                        RichText::new(format!("{:4.1}%", self.cpu_smoothed))
+                            .monospace()
+                            .size(10.5)
+                            .color(cpu_col),
+                    );
                     ui.separator();
 
                     // Preset selector pill
@@ -382,19 +406,26 @@ impl GuiFrame<'_> {
                             self.ui.show_audio_settings = !self.ui.show_audio_settings;
                         }
 
-                        // Compact Master Output slider right in top bar
+                        // Compact Master Output slider right in top bar (0%..150%, default 80%)
                         let mut vol_pct = self.params.volume * 100.0;
                         ui.label(
                             RichText::new(format!("{vol_pct:.0}%"))
                                 .monospace()
                                 .size(10.5)
-                                .color(TEXT_SECONDARY),
+                                .color(if vol_pct > 100.5 {
+                                    ACCENT_AMBER
+                                } else {
+                                    TEXT_SECONDARY
+                                }),
                         );
                         if ui
                             .add(
-                                egui::Slider::new(&mut vol_pct, 0.0..=100.0)
+                                egui::Slider::new(&mut vol_pct, 0.0..=150.0)
                                     .show_value(false)
                                     .trailing_fill(true),
+                            )
+                            .on_hover_text(
+                                "Master output volume (0%–150%, double-click or set 80% default)",
                             )
                             .changed()
                         {
@@ -431,7 +462,18 @@ impl GuiFrame<'_> {
             });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Responsive wrapping multi-row signal grid with IN/OUT endpoints, tiles, and empty slots"
+    )]
     fn render_unified_grid(&mut self, ui: &mut Ui) {
+        enum GridItem {
+            InEndpoint,
+            Block(usize),
+            EmptySlot(usize),
+            OutEndpoint,
+        }
+
         let mut actions: Vec<GridAction> = Vec::new();
         let amp_label = self.active_model_label();
         let ir_label = self.active_ir_label();
@@ -474,52 +516,88 @@ impl GuiFrame<'_> {
 
         grid_frame.show(ui, |ui| {
             paint_grid_backdrop(ui, ui.max_rect());
-            let avail_h = ui.available_height().max(116.0);
-            let top_pad = ((avail_h - 102.0) * 0.5).max(4.0);
-            ui.add_space(top_pad);
+            let avail_w = ui.available_width().max(240.0);
+            // Responsive wrapping rows/cols with vertical scrollbar (matching TUI grid)
+            let cols = ((avail_w + 16.0) / 162.0).floor().clamp(2.0, 8.0) as usize;
+            let chain_len = self.chain.len();
+            // Build flat list of grid entries: IN + chain blocks + empty "+" slots + OUT
+            let min_slots = (cols * 2).max(chain_len + 3);
+            let total_slots = min_slots.min(32);
+            let empty_count = total_slots.saturating_sub(chain_len + 2).max(1);
 
-            ScrollArea::horizontal()
+            let mut items = Vec::with_capacity(chain_len + empty_count + 2);
+            items.push(GridItem::InEndpoint);
+            for idx in 0..chain_len {
+                items.push(GridItem::Block(idx));
+            }
+            for _ in 0..empty_count {
+                items.push(GridItem::EmptySlot(chain_len));
+            }
+            items.push(GridItem::OutEndpoint);
+
+            ScrollArea::vertical()
                 .id_salt("qc_grid_scroll")
-                .auto_shrink([false, true])
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-
-                        // IN endpoint
-                        let in_sub = format!("CH {}", self.input_channel + 1);
-                        if cortex_endpoint_node(ui, "IN", &in_sub, ACCENT_AMBER).clicked() {
-                            actions.push(GridAction::Select(GATE_NODE_ID));
-                        }
-                        cortex_wire(ui, 18.0);
-
-                        // Unified chain blocks
-                        let chain_len = self.chain.len();
-                        for idx in 0..chain_len {
-                            let block = &self.chain[idx];
-                            self.render_grid_block(ui, block, &amp_label, &ir_label, &mut actions);
-                            cortex_wire(ui, 16.0);
-                        }
-
-                        // Empty "+" slot at end of chain
-                        if cortex_empty_slot(ui).clicked() {
-                            actions.push(GridAction::OpenAddAt(chain_len));
-                        }
-                        cortex_wire(ui, 18.0);
-
-                        // OUT endpoint
-                        let out_sub = format!(
-                            "OUT {}-{}",
-                            self.output_pair * 2 + 1,
-                            self.output_pair * 2 + 2
-                        );
-                        if cortex_endpoint_node(ui, "OUT", &out_sub, ACCENT_GREEN).clicked() {
-                            self.refresh_devices();
-                            self.ui.show_audio_settings = true;
-                        }
-                    });
+                    ui.spacing_mut().item_spacing.y = 14.0;
+                    let total_items = items.len();
+                    for (row_idx, row_slice) in items.chunks(cols).enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (col_idx, item) in row_slice.iter().enumerate() {
+                                let global_idx = row_idx * cols + col_idx;
+                                match *item {
+                                    GridItem::InEndpoint => {
+                                        let in_sub = format!("CH {}", self.input_channel + 1);
+                                        if cortex_endpoint_node(ui, "IN", &in_sub, ACCENT_AMBER)
+                                            .on_hover_text(
+                                                "Click to configure input device & channel",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.refresh_devices();
+                                            self.ui.show_audio_settings = true;
+                                        }
+                                    }
+                                    GridItem::Block(idx) => {
+                                        let block = &self.chain[idx];
+                                        self.render_grid_block(
+                                            ui,
+                                            block,
+                                            &amp_label,
+                                            &ir_label,
+                                            &mut actions,
+                                        );
+                                    }
+                                    GridItem::EmptySlot(insert_at) => {
+                                        if cortex_empty_slot(ui).clicked() {
+                                            actions.push(GridAction::OpenAddAt(insert_at));
+                                        }
+                                    }
+                                    GridItem::OutEndpoint => {
+                                        let out_sub = format!(
+                                            "OUT {}-{}",
+                                            self.output_pair * 2 + 1,
+                                            self.output_pair * 2 + 2
+                                        );
+                                        if cortex_endpoint_node(ui, "OUT", &out_sub, ACCENT_GREEN)
+                                            .on_hover_text(
+                                                "Click to configure output device & pair",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.refresh_devices();
+                                            self.ui.show_audio_settings = true;
+                                        }
+                                    }
+                                }
+                                if col_idx + 1 < row_slice.len() && global_idx + 1 < total_items {
+                                    cortex_wire(ui, 16.0);
+                                }
+                            }
+                        });
+                    }
                 });
-
-            ui.add_space(top_pad);
         });
 
         for act in actions {

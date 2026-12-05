@@ -12,7 +12,7 @@ use rig_core::metronome::{ClickSound, MAX_BPM, MIN_BPM, TimeSignature};
 use rig_core::rig::gate::{INPUT_GATE_MAX_DB, INPUT_GATE_MIN_DB};
 use rig_session::{
     AMP_NODE_ID, BUFFER_SIZES, CAB_NODE_ID, ChainBlock, GATE_NODE_ID, PEDAL_CATALOG, PedalCategory,
-    PedalDef, PedalPosition, RigSession, find_pedal_def, pedal_sync_meta,
+    PedalDef, PedalPosition, RigPresetFile, RigSession, find_pedal_def, pedal_sync_meta,
 };
 use tui_scrollview::ScrollViewState;
 
@@ -88,6 +88,8 @@ pub enum ModalOverlay {
     AddPedal,
     AudioSettings,
     Tuner,
+    Presets,
+    Help,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,10 +179,15 @@ pub struct HitRegions {
     pub grid_area: Rect,
     pub btn_power: Rect,
     pub btn_mute: Rect,
+    pub btn_preset: Rect,
+    pub btn_master_vol: Rect,
     pub btn_audio: Rect,
     pub btn_zoom_out: Rect,
     pub btn_zoom_in: Rect,
     pub btn_add: Rect,
+    pub btn_help: Rect,
+    pub btn_grid_in: Rect,
+    pub btn_grid_out: Rect,
     pub inspector_area: Rect,
     // Metronome & Live Tuner transport bar
     pub btn_metro_play: Rect,
@@ -229,6 +236,7 @@ pub struct TuiApp {
     pub drag_hover: Option<usize>,
     pub dragging_knob: Option<(usize, usize, u16)>,
     pub dragging_param: Option<usize>,
+    pub dragging_master_vol: bool,
     pub last_click: Option<(usize, Instant)>,
 
     // Hitboxes populated each render pass
@@ -241,7 +249,7 @@ pub struct TuiApp {
     pub modal_tab_hits: Vec<(PedalCategoryFilter, Rect)>,
     pub modal_sort_hit: Rect,
 
-    // Modals (Add Pedal, Audio Settings, Chromatic Tuner)
+    // Modals (Add Pedal, Audio Settings, Chromatic Tuner, Presets, Help)
     pub modal: ModalOverlay,
     pub add_pedal_cursor: usize,
     pub add_pedal_filter: String,
@@ -249,10 +257,8 @@ pub struct TuiApp {
     pub add_pedal_sort: PedalSortMode,
     pub audio_cursor: usize,
     pub tuner_cursor: usize,
+    pub preset_cursor: usize,
 
-    // TUI-local CPU meter smoothing & lifecycle
-    pub cpu_smoothed: f32,
-    pub cpu_peak_hold: f32,
     pub should_quit: bool,
 }
 
@@ -271,6 +277,7 @@ impl TuiApp {
             drag_hover: None,
             dragging_knob: None,
             dragging_param: None,
+            dragging_master_vol: false,
             last_click: None,
             hits: HitRegions::default(),
             cell_hits: Vec::new(),
@@ -287,8 +294,7 @@ impl TuiApp {
             add_pedal_sort: PedalSortMode::Category,
             audio_cursor: 0,
             tuner_cursor: 0,
-            cpu_smoothed: 0.0,
-            cpu_peak_hold: 0.0,
+            preset_cursor: 0,
             should_quit: false,
         };
         app.sync_slots_from_session(session);
@@ -303,15 +309,6 @@ impl TuiApp {
         session.poll();
         if session.revision != self.last_synced_revision {
             self.sync_slots_from_session(session);
-        }
-
-        let cpu = session.status.dsp_cpu_percent;
-        self.cpu_smoothed = self.cpu_smoothed * 0.80 + cpu * 0.20;
-        let cpu_peak = session.status.dsp_cpu_peak_percent;
-        if cpu_peak >= self.cpu_peak_hold {
-            self.cpu_peak_hold = cpu_peak;
-        } else {
-            self.cpu_peak_hold = (self.cpu_peak_hold * 0.96).max(cpu_peak);
         }
 
         // Sync TUI tuner modal open flag if toggled from egui
@@ -416,8 +413,8 @@ impl TuiApp {
     pub fn param_count_for_slot(&self, session: &RigSession, slot_idx: usize) -> usize {
         match self.block_at(session, slot_idx) {
             Some(ChainBlock::Gate) => 1,
-            Some(ChainBlock::NamAmp) => 7,
-            Some(ChainBlock::CabIr) => 2,
+            Some(ChainBlock::NamAmp) => 8,
+            Some(ChainBlock::CabIr) => 3,
             Some(ChainBlock::Pedal(p)) => {
                 let base = find_pedal_def(&p.kind).knobs.len();
                 if pedal_sync_meta(&p.kind).is_some() {
@@ -508,6 +505,10 @@ impl TuiApp {
         session.set_toast(format!("Added {name} ({})", pos.as_str()));
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Dispatches parameter step adjustments across Gate, NAM Amp, Cab IR, and Pedal slots"
+    )]
     pub fn adjust_slot_param(
         &self,
         session: &mut RigSession,
@@ -573,6 +574,9 @@ impl TuiApp {
                     session.params.eq_enabled = !session.params.eq_enabled;
                     session.params_dirty = true;
                 }
+                7 => {
+                    browse_nam_model(session);
+                }
                 _ => {}
             },
             CAB_NODE_ID => match param_idx {
@@ -595,6 +599,9 @@ impl TuiApp {
                 1 => {
                     session.params.cab_enabled = !session.params.cab_enabled;
                     session.params_dirty = true;
+                }
+                2 => {
+                    browse_cab_ir(session);
                 }
                 _ => {}
             },
@@ -733,6 +740,22 @@ impl TuiApp {
                 self.handle_tuner_key(key, session);
                 return;
             }
+            ModalOverlay::Presets => {
+                self.handle_presets_key(key, session);
+                return;
+            }
+            ModalOverlay::Help => {
+                if matches!(
+                    key.code,
+                    KeyCode::Esc
+                        | KeyCode::Char('h' | 'H' | '?' | 'q' | 'Q')
+                        | KeyCode::F(1)
+                        | KeyCode::Enter
+                ) {
+                    self.modal = ModalOverlay::None;
+                }
+                return;
+            }
             ModalOverlay::None => {}
         }
 
@@ -793,7 +816,7 @@ impl TuiApp {
     }
 
     fn handle_audio_settings_key(&mut self, key: KeyEvent, session: &mut RigSession) {
-        const AUDIO_ROWS: usize = 4;
+        const AUDIO_ROWS: usize = 6;
         match key.code {
             KeyCode::Esc | KeyCode::Char('s' | 'S') => self.modal = ModalOverlay::None,
             KeyCode::Up | KeyCode::Char('k' | 'K') => {
@@ -802,8 +825,8 @@ impl TuiApp {
             KeyCode::Down | KeyCode::Char('j' | 'J') => {
                 self.audio_cursor = (self.audio_cursor + 1).min(AUDIO_ROWS - 1);
             }
-            KeyCode::Left | KeyCode::Char('h' | 'H') => self.adjust_audio_setting(session, false),
-            KeyCode::Right | KeyCode::Char('l' | 'L' | ' ') | KeyCode::Enter => {
+            KeyCode::Left => self.adjust_audio_setting(session, false),
+            KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter => {
                 self.adjust_audio_setting(session, true);
             }
             KeyCode::Char('r' | 'R') => {
@@ -812,6 +835,57 @@ impl TuiApp {
             }
             _ => {}
         }
+    }
+
+    fn handle_presets_key(&mut self, key: KeyEvent, session: &mut RigSession) {
+        const PRESET_ROWS: usize = 7;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('f' | 'F') => self.modal = ModalOverlay::None,
+            KeyCode::Up => {
+                self.preset_cursor = self.preset_cursor.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                self.preset_cursor = (self.preset_cursor + 1).min(PRESET_ROWS - 1);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let idx = self.preset_cursor;
+                self.activate_preset_row(idx, session);
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_preset_row(&mut self, idx: usize, session: &mut RigSession) {
+        self.modal = ModalOverlay::None;
+        match idx {
+            0 => session.load_starter_rig(
+                "5153 Modern High-Gain",
+                "5153",
+                "mesa",
+                &["ts808"],
+                &["delay", "reverb"],
+            ),
+            1 => session.load_starter_rig(
+                "JCM800 Classic Crunch",
+                "jcm",
+                "celestion",
+                &["klon"],
+                &["reverb"],
+            ),
+            2 => session.load_starter_rig(
+                "Deluxe Clean + Chorus",
+                "deluxe-a2",
+                "eminence",
+                &["comp"],
+                &["chorus", "reverb"],
+            ),
+            3 => browse_preset_json(session),
+            4 => save_preset_json(session),
+            5 => browse_nam_model(session),
+            6 => browse_cab_ir(session),
+            _ => {}
+        }
+        self.sync_slots_from_session(session);
     }
 
     fn handle_tuner_key(&mut self, key: KeyEvent, session: &mut RigSession) {
@@ -895,6 +969,17 @@ impl TuiApp {
                 reopen = true;
             }
             2 => {
+                let in_count = u32::from(session.status.input_channels).max(2);
+                let cur = session.input_channel % in_count;
+                let next = if forward {
+                    (cur + 1) % in_count
+                } else {
+                    (cur + in_count - 1) % in_count
+                };
+                session.input_channel = next;
+                session.controller.set_input_channel(next);
+            }
+            3 => {
                 let mut opts: Vec<Option<String>> = vec![None];
                 for d in &session.output_devices {
                     opts.push(Some(d.clone()));
@@ -911,7 +996,18 @@ impl TuiApp {
                 session.selected_output_device.clone_from(&opts[next]);
                 reopen = true;
             }
-            3 => {
+            4 => {
+                let out_pairs = (u32::from(session.status.output_channels) / 2).max(1);
+                let cur = session.output_pair % out_pairs;
+                let next = if forward {
+                    (cur + 1) % out_pairs
+                } else {
+                    (cur + out_pairs - 1) % out_pairs
+                };
+                session.output_pair = next;
+                session.controller.set_output_pair(next);
+            }
+            5 => {
                 let cur = BUFFER_SIZES
                     .iter()
                     .position(|&b| b == session.buffer_frames)
@@ -1008,7 +1104,15 @@ impl TuiApp {
                 session.metronome_dirty = true;
             }
             KeyCode::Char('s' | 'S') => {
+                session.refresh_devices();
                 self.modal = ModalOverlay::AudioSettings;
+            }
+            KeyCode::Char('f' | 'F') => {
+                self.modal = ModalOverlay::Presets;
+                self.preset_cursor = 0;
+            }
+            KeyCode::Char('h' | 'H' | '?') | KeyCode::F(1) => {
+                self.modal = ModalOverlay::Help;
             }
             KeyCode::Char('a' | 'A') => {
                 self.modal = ModalOverlay::AddPedal;
@@ -1028,8 +1132,8 @@ impl TuiApp {
                 self.zoom = ZoomLevel::Auto;
                 self.scroll_state.scroll_to_top();
             }
-            KeyCode::Left | KeyCode::Char('h' | 'H') => {
-                let coarse = shift || alt || matches!(key.code, KeyCode::Char('H'));
+            KeyCode::Left => {
+                let coarse = shift || alt;
                 match self.focus {
                     FocusPane::Grid => {
                         if coarse && self.cursor > 0 {
@@ -1044,8 +1148,8 @@ impl TuiApp {
                     }
                 }
             }
-            KeyCode::Right | KeyCode::Char('l' | 'L') => {
-                let coarse = shift || alt || matches!(key.code, KeyCode::Char('L'));
+            KeyCode::Right => {
+                let coarse = shift || alt;
                 match self.focus {
                     FocusPane::Grid => {
                         if coarse && self.cursor + 1 < GRID_SLOTS {
@@ -1060,8 +1164,8 @@ impl TuiApp {
                     }
                 }
             }
-            KeyCode::Up | KeyCode::Char('k' | 'K') => {
-                let move_block = shift || alt || matches!(key.code, KeyCode::Char('K'));
+            KeyCode::Up => {
+                let move_block = shift || alt;
                 match self.focus {
                     FocusPane::Grid => {
                         if self.cursor >= cols {
@@ -1080,8 +1184,8 @@ impl TuiApp {
                     }
                 }
             }
-            KeyCode::Down | KeyCode::Char('j' | 'J') => {
-                let move_block = shift || alt || matches!(key.code, KeyCode::Char('J'));
+            KeyCode::Down => {
+                let move_block = shift || alt;
                 match self.focus {
                     FocusPane::Grid => {
                         if self.cursor + cols < GRID_SLOTS {
@@ -1147,7 +1251,36 @@ impl TuiApp {
                         .set_output_open(!session.status.output_open);
                     return;
                 }
+                if rect_contains(self.hits.btn_preset, x, y) {
+                    self.modal = ModalOverlay::Presets;
+                    self.preset_cursor = 0;
+                    return;
+                }
+                if rect_contains(self.hits.btn_master_vol, x, y) {
+                    let norm = norm_from_rect(self.hits.btn_master_vol, x);
+                    session.params.volume = (norm as f32 * 1.5).clamp(0.0, 1.5);
+                    session.params_dirty = true;
+                    self.dragging_master_vol = true;
+                    return;
+                }
                 if rect_contains(self.hits.btn_audio, x, y) {
+                    session.refresh_devices();
+                    self.modal = ModalOverlay::AudioSettings;
+                    return;
+                }
+                if rect_contains(self.hits.btn_help, x, y) {
+                    self.modal = ModalOverlay::Help;
+                    return;
+                }
+                if rect_contains(self.hits.btn_grid_in, x, y) {
+                    session.refresh_devices();
+                    self.audio_cursor = 2; // Input Channel
+                    self.modal = ModalOverlay::AudioSettings;
+                    return;
+                }
+                if rect_contains(self.hits.btn_grid_out, x, y) {
+                    session.refresh_devices();
+                    self.audio_cursor = 4; // Output Pair
                     self.modal = ModalOverlay::AudioSettings;
                     return;
                 }
@@ -1298,6 +1431,12 @@ impl TuiApp {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
+                if self.dragging_master_vol {
+                    let norm = norm_from_rect(self.hits.btn_master_vol, x);
+                    session.params.volume = (norm as f32 * 1.5).clamp(0.0, 1.5);
+                    session.params_dirty = true;
+                    return;
+                }
                 if let Some((slot_idx, param_idx, last_y)) = self.dragging_knob {
                     let dy = i32::from(last_y) - i32::from(y);
                     if dy != 0 {
@@ -1329,8 +1468,14 @@ impl TuiApp {
                 }
                 self.dragging_knob = None;
                 self.dragging_param = None;
+                self.dragging_master_vol = false;
             }
             MouseEventKind::ScrollUp => {
+                if rect_contains(self.hits.btn_master_vol, x, y) {
+                    session.params.volume = (session.params.volume + 0.05).clamp(0.0, 1.5);
+                    session.params_dirty = true;
+                    return;
+                }
                 if rect_contains(self.hits.btn_metro_bpm_val, x, y) {
                     session.metronome.bpm = (session.metronome.bpm + 1.0).clamp(MIN_BPM, MAX_BPM);
                     session.metronome_dirty = true;
@@ -1364,6 +1509,11 @@ impl TuiApp {
                 }
             }
             MouseEventKind::ScrollDown => {
+                if rect_contains(self.hits.btn_master_vol, x, y) {
+                    session.params.volume = (session.params.volume - 0.05).clamp(0.0, 1.5);
+                    session.params_dirty = true;
+                    return;
+                }
                 if rect_contains(self.hits.btn_metro_bpm_val, x, y) {
                     session.metronome.bpm = (session.metronome.bpm - 1.0).clamp(MIN_BPM, MAX_BPM);
                     session.metronome_dirty = true;
@@ -1402,7 +1552,7 @@ impl TuiApp {
 
     fn is_discrete_param(&self, session: &RigSession, slot_idx: usize, param_idx: usize) -> bool {
         match self.block_at(session, slot_idx) {
-            Some(ChainBlock::NamAmp) => param_idx == 0 || param_idx == 6,
+            Some(ChainBlock::NamAmp) => param_idx == 0 || param_idx >= 6,
             Some(ChainBlock::CabIr) => true,
             Some(ChainBlock::Pedal(p)) => {
                 let base = find_pedal_def(&p.kind).knobs.len();
@@ -1468,6 +1618,13 @@ impl TuiApp {
                             self.tuner_cursor = idx;
                             self.adjust_tuner_setting(session, true);
                         }
+                        ModalOverlay::Presets => {
+                            self.preset_cursor = idx;
+                            self.activate_preset_row(idx, session);
+                        }
+                        ModalOverlay::Help => {
+                            self.modal = ModalOverlay::None;
+                        }
                         ModalOverlay::None => {}
                     }
                 }
@@ -1515,7 +1672,10 @@ impl TuiApp {
                         self.adjust_tuner_setting(session, true);
                     }
                 }
-                ModalOverlay::None => {}
+                ModalOverlay::Presets => {
+                    self.preset_cursor = self.preset_cursor.saturating_sub(1);
+                }
+                ModalOverlay::Help | ModalOverlay::None => {}
             },
             MouseEventKind::ScrollDown => match self.modal {
                 ModalOverlay::AddPedal => {
@@ -1544,10 +1704,75 @@ impl TuiApp {
                         self.adjust_tuner_setting(session, false);
                     }
                 }
-                ModalOverlay::None => {}
+                ModalOverlay::Presets => {
+                    self.preset_cursor = (self.preset_cursor + 1).min(6);
+                }
+                ModalOverlay::Help | ModalOverlay::None => {}
             },
             _ => {}
         }
+    }
+}
+
+fn browse_preset_json(session: &mut RigSession) {
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("Rig Preset JSON", &["json"])
+        .pick_file()
+    else {
+        return;
+    };
+    match std::fs::read_to_string(&path)
+        .map_err(|e| format!("Read error: {e}"))
+        .and_then(|s| serde_json::from_str::<RigPresetFile>(&s).map_err(|e| format!("{e}")))
+    {
+        Ok(preset) => session.apply_preset(preset),
+        Err(err) => session.last_error = Some(format!("Failed to load preset: {err}")),
+    }
+}
+
+fn save_preset_json(session: &mut RigSession) {
+    let Some(path) = rfd::FileDialog::new()
+        .add_filter("Rig Preset JSON", &["json"])
+        .set_file_name("my-nam-rig.json")
+        .save_file()
+    else {
+        return;
+    };
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Preset")
+        .to_string();
+    let preset = session.build_preset(name.clone());
+    match serde_json::to_string_pretty(&preset)
+        .map_err(|e| format!("Serialize error: {e}"))
+        .and_then(|json| std::fs::write(&path, json).map_err(|e| format!("Write error: {e}")))
+    {
+        Ok(()) => {
+            session.preset_name = name;
+            session.set_toast(format!("Saved preset {}", path.display()));
+        }
+        Err(err) => session.last_error = Some(err),
+    }
+}
+
+fn browse_nam_model(session: &mut RigSession) {
+    if let Some(path) = rfd::FileDialog::new()
+        .add_filter("NAM Capture", &["nam"])
+        .pick_file()
+    {
+        session.set_toast(format!("Loading NAM {}", path.display()));
+        session.controller.load_model(Some(path));
+    }
+}
+
+fn browse_cab_ir(session: &mut RigSession) {
+    if let Some(path) = rfd::FileDialog::new()
+        .add_filter("Cabinet IR", &["wav", "flac"])
+        .pick_file()
+    {
+        session.set_toast(format!("Loading IR {}", path.display()));
+        session.controller.load_ir(Some(path));
     }
 }
 
