@@ -687,6 +687,18 @@ pub fn discover_bundled_assets() -> (Vec<DiscoveredAsset>, Vec<DiscoveredAsset>)
     (models, irs)
 }
 
+/// Scans the user's locally saved TONE3000 library directories (`models/*.nam`, `irs/*.wav|flac`).
+pub fn discover_user_library_assets(
+    models_dir: &Path,
+    irs_dir: &Path,
+) -> (Vec<DiscoveredAsset>, Vec<DiscoveredAsset>) {
+    let models = scan_dir_with_ext(models_dir, "nam");
+    let mut irs = scan_dir_with_ext(irs_dir, "wav");
+    irs.extend(scan_dir_with_ext(irs_dir, "flac"));
+    irs.sort_by(|a, b| a.label.cmp(&b.label));
+    (models, irs)
+}
+
 fn scan_dir_with_ext(dir: &Path, ext: &str) -> Vec<DiscoveredAsset> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -736,4 +748,37 @@ pub fn find_asset_by_stem(assets: &[DiscoveredAsset], stem_substr: &str) -> Opti
                 .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
         })
         .map(|a| a.path.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovers_user_library_models_and_irs_sorted_and_filtered() {
+        let base =
+            std::env::temp_dir().join(format!("gt-rig-egui-lib-test-{}", std::process::id()));
+        let models_dir = base.join("models");
+        let irs_dir = base.join("irs");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&models_dir).expect("create models dir");
+        std::fs::create_dir_all(&irs_dir).expect("create irs dir");
+
+        std::fs::write(models_dir.join("zeta-amp.nam"), b"{}").expect("write zeta");
+        std::fs::write(models_dir.join("alpha-amp.NAM"), b"{}").expect("write alpha");
+        std::fs::write(models_dir.join("notes.txt"), b"ignore").expect("write txt");
+
+        std::fs::write(irs_dir.join("mesa-v30.wav"), b"RIFF").expect("write wav");
+        std::fs::write(irs_dir.join("greenback.flac"), b"fLaC").expect("write flac");
+        std::fs::write(irs_dir.join("readme.md"), b"ignore").expect("write md");
+
+        let (models, irs) = discover_user_library_assets(&models_dir, &irs_dir);
+        let model_labels: Vec<&str> = models.iter().map(|a| a.label.as_str()).collect();
+        let ir_labels: Vec<&str> = irs.iter().map(|a| a.label.as_str()).collect();
+
+        assert_eq!(model_labels, vec!["alpha-amp", "zeta-amp"]);
+        assert_eq!(ir_labels, vec!["greenback", "mesa-v30"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

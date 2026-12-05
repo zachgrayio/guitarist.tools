@@ -21,6 +21,12 @@ tui-scrollview = "0.5"
 crossterm = "0.28"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+crossbeam-channel = "0.5.17"
+ureq = { version = "3.0", features = ["json"] }
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.3"
+dirs = "6.0"
 
 [profile.dev]
 debug = "line-tables-only"
