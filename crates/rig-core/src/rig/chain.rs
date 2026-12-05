@@ -295,6 +295,11 @@ impl RigChain {
         self.metronome.status()
     }
 
+    #[must_use]
+    pub const fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+
     /// True while the front-of-chain input noise gate is actively attenuating the input.
     #[must_use]
     pub const fn is_input_gate_clamping(&self) -> bool {

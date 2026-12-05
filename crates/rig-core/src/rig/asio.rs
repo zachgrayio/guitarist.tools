@@ -10,6 +10,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
@@ -557,7 +558,7 @@ static ACTIVE_STATE: AtomicPtr<AsioCallbackState> = AtomicPtr::new(ptr::null_mut
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Real-time ASIO audio callback draining lock-free commands, processing DSP, and writing output channels"
+    reason = "Real-time ASIO bufferSwitch callback handles input decode, DSP, CPU timing, and output encode"
 )]
 unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_process: i32) {
     let ptr = ACTIVE_STATE.load(Ordering::Acquire);
@@ -622,9 +623,13 @@ unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_proces
         }
 
         state.meters.push_pitch_samples(&state.left[..n]);
+        let t0 = Instant::now();
         state
             .chain
             .process_stereo(&mut state.left[..n], &mut state.right[..n]);
+        state
+            .meters
+            .record_dsp_load(t0.elapsed(), n, state.chain.sample_rate());
         state
             .meters
             .input_gate_clamping
