@@ -1,7 +1,6 @@
 //! GPU-accelerated `egui` frontend backed by the shared headless `RigSession`.
 
 pub mod app;
-pub mod tone3000;
 pub mod tone3000_ui;
 pub mod widgets;
 
@@ -13,6 +12,8 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals,
 };
 use rig_session::RigSession;
+
+use crate::tone3000_vm::Tone3000State;
 
 fn load_system_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -97,6 +98,7 @@ fn configure_cortex_theme(ctx: &egui::Context) {
 
 pub fn run_gui(
     session: Arc<Mutex<RigSession>>,
+    tone3000: Arc<Mutex<Tone3000State>>,
     shutdown: Arc<AtomicBool>,
     screenshot_path: Option<PathBuf>,
     dual_mode: bool,
@@ -117,6 +119,7 @@ pub fn run_gui(
             configure_cortex_theme(&cc.egui_ctx);
             Ok(Box::new(app::RigGuiApp::new(
                 session,
+                tone3000,
                 shutdown,
                 screenshot_path,
                 dual_mode,
