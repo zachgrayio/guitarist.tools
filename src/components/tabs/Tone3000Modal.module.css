@@ -78,7 +78,7 @@
     padding: 0.4rem 0.6rem;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-default, var(--border-subtle));
-    background: var(--surface-base);
+    background: var(--surface-panel);
     color: var(--text-primary);
     font-size: var(--text-sm);
     min-inline-size: 0;
