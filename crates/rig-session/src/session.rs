@@ -89,6 +89,8 @@ pub struct RigSession {
     // Live telemetry & status
     pub status: LiveRigStatus,
     pub peak_smoothed: f32,
+    pub cpu_smoothed: f32,
+    pub cpu_peak_hold: f32,
     pub last_error: Option<String>,
     pub toast: Option<(String, Instant)>,
     pub busy_audio: bool,
@@ -186,6 +188,8 @@ impl RigSession {
             active_ir_path: default_ir,
             status: LiveRigStatus::default(),
             peak_smoothed: 0.0,
+            cpu_smoothed: 0.0,
+            cpu_peak_hold: 0.0,
             last_error: None,
             toast: None,
             busy_audio: false,
@@ -344,6 +348,15 @@ impl RigSession {
             self.peak_smoothed = peak;
         } else {
             self.peak_smoothed = (self.peak_smoothed * 0.88).max(peak);
+        }
+
+        let cpu = self.status.dsp_cpu_percent;
+        self.cpu_smoothed = self.cpu_smoothed * 0.80 + cpu * 0.20;
+        let cpu_peak = self.status.dsp_cpu_peak_percent;
+        if cpu_peak >= self.cpu_peak_hold {
+            self.cpu_peak_hold = cpu_peak;
+        } else {
+            self.cpu_peak_hold = (self.cpu_peak_hold * 0.96).max(cpu_peak);
         }
 
         if self.params_dirty {
