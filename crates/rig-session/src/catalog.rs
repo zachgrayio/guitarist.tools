@@ -3,11 +3,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use eframe::egui::Color32;
 use rig_core::metronome::{MetronomeConfig, NoteDuration};
 use rig_core::rig::chain::RigParams;
 use rig_core::rig::pedals::PedalSpec;
 use serde::{Deserialize, Serialize};
+
+/// UI-agnostic 8-bit RGB color tuple converted by `egui` (`Color32`) or `ratatui` (`Color::Rgb`).
+pub type Rgb = [u8; 3];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,7 +68,7 @@ pub struct PedalDef {
 
 impl PedalDef {
     /// Vivid studio accent color tuned for high legibility on dark matte Quad Cortex tiles.
-    pub const fn tile_accent(self) -> Color32 {
+    pub const fn tile_accent(self) -> Rgb {
         const fn lift(c: u8) -> u8 {
             let v = c as u16;
             let boosted = if v < 120 {
@@ -77,7 +79,7 @@ impl PedalDef {
             if boosted > 255 { 255 } else { boosted as u8 }
         }
         let [r, g, b] = self.body_rgb;
-        Color32::from_rgb(lift(r), lift(g), lift(b))
+        [lift(r), lift(g), lift(b)]
     }
 }
 
@@ -721,4 +723,17 @@ fn prettify_asset_name(stem: &str) -> String {
         "eminence" => "Eminence 1x12 Open".to_string(),
         other => other.to_string(),
     }
+}
+
+pub fn find_asset_by_stem(assets: &[DiscoveredAsset], stem_substr: &str) -> Option<PathBuf> {
+    let needle = stem_substr.to_ascii_lowercase();
+    assets
+        .iter()
+        .find(|a| {
+            a.path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
+        })
+        .map(|a| a.path.clone())
 }

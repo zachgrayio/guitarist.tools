@@ -1,16 +1,16 @@
-//! Standalone GPU-accelerated NeuralDSP / Quad Cortex-style NAM guitar rig (`egui` + `rig-core`).
+//! GPU-accelerated `egui` frontend backed by the shared headless `RigSession`.
 
-mod app;
-mod catalog;
-mod widgets;
-mod worker;
+pub mod app;
+pub mod widgets;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Visuals,
 };
+use rig_session::RigSession;
 
 fn load_system_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -93,18 +93,12 @@ fn configure_cortex_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
-fn parse_screenshot_arg() -> Option<PathBuf> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--screenshot" {
-            return args.next().map(PathBuf::from);
-        }
-    }
-    None
-}
-
-fn main() -> eframe::Result {
-    let screenshot_path = parse_screenshot_arg();
+pub fn run_gui(
+    session: Arc<Mutex<RigSession>>,
+    shutdown: Arc<AtomicBool>,
+    screenshot_path: Option<PathBuf>,
+    dual_mode: bool,
+) -> eframe::Result {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Guitarist.tools — NAM Rig")
@@ -113,12 +107,20 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let shutdown_on_exit = Arc::clone(&shutdown);
+    let res = eframe::run_native(
         "Guitarist.tools — NAM Rig",
         native_options,
         Box::new(move |cc| {
             configure_cortex_theme(&cc.egui_ctx);
-            Ok(Box::new(app::RigApp::new(screenshot_path)))
+            Ok(Box::new(app::RigGuiApp::new(
+                session,
+                shutdown,
+                screenshot_path,
+                dual_mode,
+            )))
         }),
-    )
+    );
+    shutdown_on_exit.store(true, Ordering::Relaxed);
+    res
 }

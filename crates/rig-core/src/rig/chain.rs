@@ -66,7 +66,7 @@ impl Default for RigParams {
             mid: 50.0,
             treble: 50.0,
             cab_enabled: true,
-            volume: 0.85,
+            volume: 0.80,
         }
     }
 }
@@ -255,7 +255,7 @@ impl RigChain {
             1.0,
             eq_db(p.treble, 9.0),
         ));
-        self.master = p.volume.clamp(0.0, 1.0) * 0.9;
+        self.master = p.volume.clamp(0.0, 1.5) * 0.9;
         self.params = p;
     }
 
@@ -293,6 +293,11 @@ impl RigChain {
     #[must_use]
     pub const fn metronome_status(&self) -> MetronomeStatus {
         self.metronome.status()
+    }
+
+    #[must_use]
+    pub const fn sample_rate(&self) -> f32 {
+        self.sample_rate
     }
 
     /// True while the front-of-chain input noise gate is actively attenuating the input.

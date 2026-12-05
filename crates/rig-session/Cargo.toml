@@ -1,44 +1,16 @@
 [package]
-name = "rig-egui"
+name = "rig-session"
 version = "0.1.0"
 license = "MIT"
-description = "Standalone GPU-accelerated NeuralDSP-style native NAM guitar rig powered by egui and rig-core"
+description = "Headless ViewModel, pedal catalog, and audio worker shared across rig UIs (egui & ratatui)"
 edition = "2024"
 rust-version = "1.100.1"
 
 [dependencies]
 rig-core = { path = "../rig-core" }
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
-rfd = "0.15"
+crossbeam-channel = "0.5.17"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-crossbeam-channel = "0.5.17"
-
-[profile.dev]
-debug = "line-tables-only"
-incremental = true
-overflow-checks = true
-
-[profile.dev.package.rig-core]
-opt-level = 3
-
-[profile.dev.package.nam-rs]
-opt-level = 3
-
-[profile.dev.package.realfft]
-opt-level = 3
-
-[profile.dev.package.rustfft]
-opt-level = 3
-
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
-panic = "abort"
-strip = "symbols"
-overflow-checks = false
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

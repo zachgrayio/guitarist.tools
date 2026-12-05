@@ -4,60 +4,35 @@
 //! Pedals placed before the NAM Amp automatically run Pre-Amp; pedals placed after automatically
 //! run Post-Amp (FX Loop). Clicking any tile opens its controls in the bottom parameter deck.
 
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
     Vec2, ViewportCommand,
 };
-use rig_core::devices::list_audio_devices;
 use rig_core::metronome::{
-    ClickSound, MAX_BPM, MIN_BPM, MetronomeConfig, MetronomeSubdivision, NoteDuration,
-    TimeSignature,
+    ClickSound, MAX_BPM, MIN_BPM, MetronomeSubdivision, NoteDuration, TimeSignature,
 };
-use rig_core::pitch::{NativePitchEvent, midi_note_name, pitch_relative_to_a4};
-use rig_core::rig::chain::RigParams;
-use rig_core::rig::engine::{
-    LiveRigDriverOption, LiveRigStartConfig, LiveRigStatus, list_live_rig_drivers,
-};
+use rig_core::rig::engine::LiveRigDriverOption;
 use rig_core::rig::gate::{INPUT_GATE_MAX_DB, INPUT_GATE_MIN_DB, INPUT_GATE_OFF_DB};
-
-use crate::catalog::{
-    DiscoveredAsset, PEDAL_CATALOG, PedalCategory, PedalPosition, PedalSlot, RigPresetFile,
-    discover_bundled_assets, find_pedal_def, pedal_sync_meta,
+use rig_session::{
+    AMP_NODE_ID, BUFFER_SIZES, CAB_NODE_ID, ChainBlock, GATE_NODE_ID, PEDAL_CATALOG, PedalCategory,
+    PedalPosition, Rgb, RigPresetFile, RigSession, find_pedal_def, pedal_sync_meta,
 };
-use crate::widgets::{
+
+use super::widgets::{
     ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_ELEVATED, BG_SURFACE,
     BORDER_DIM, KnobStyle, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TileIcon, TileSpec,
-    cortex_empty_slot, cortex_endpoint_node, cortex_grid_tile, cortex_wire, input_meter_bar,
-    led_dot, paint_grid_backdrop, rotary_knob, toggle_pill,
+    cortex_empty_slot, cortex_endpoint_node, cortex_grid_tile, cortex_wire, dsp_cpu_meter_bar,
+    input_meter_bar, led_dot, paint_grid_backdrop, rotary_knob, toggle_pill,
 };
-use crate::worker::{RigController, WorkerEvent};
 
-const BUFFER_SIZES: &[u32] = &[8, 16, 32, 64, 128, 256];
-const GATE_NODE_ID: u64 = 1;
-const AMP_NODE_ID: u64 = 2;
-const CAB_NODE_ID: u64 = 3;
-const FIRST_PEDAL_ID: u64 = 10;
-
-#[derive(Debug, Clone)]
-enum ChainBlock {
-    Gate,
-    NamAmp,
-    CabIr,
-    Pedal(PedalSlot),
-}
-
-impl ChainBlock {
-    const fn id(&self) -> u64 {
-        match self {
-            Self::Gate => GATE_NODE_ID,
-            Self::NamAmp => AMP_NODE_ID,
-            Self::CabIr => CAB_NODE_ID,
-            Self::Pedal(p) => p.id,
-        }
-    }
+const fn rgb(c: Rgb) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
 }
 
 enum GridAction {
@@ -78,323 +53,68 @@ enum GridAction {
 
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "Independent UI modal visibility, screenshot state, and dirty-sync flags on eframe App"
+    reason = "Independent egui modal visibility, dual-mode repaint, and screenshot flags"
 )]
-pub struct RigApp {
-    controller: RigController,
-    params: RigParams,
-    chain: Vec<ChainBlock>,
-    next_pedal_id: u64,
-    selected_id: u64,
-    preset_name: String,
-
-    // Audio routing
-    drivers: Vec<LiveRigDriverOption>,
-    selected_driver: String,
-    input_devices: Vec<String>,
-    output_devices: Vec<String>,
-    selected_input_device: Option<String>,
-    selected_output_device: Option<String>,
-    buffer_frames: u32,
-    input_channel: u32,
-    output_pair: u32,
-
-    // Bundled & active NAM/IR assets
-    bundled_models: Vec<DiscoveredAsset>,
-    bundled_irs: Vec<DiscoveredAsset>,
-    active_model_path: Option<PathBuf>,
-    active_ir_path: Option<PathBuf>,
-
-    // Live telemetry & UI state
-    status: LiveRigStatus,
-    peak_smoothed: f32,
-    last_error: Option<String>,
-    toast: Option<(String, Instant)>,
-    busy_audio: bool,
+struct GuiState {
     show_audio_settings: bool,
     show_add_pedal: bool,
     insert_index: usize,
-    params_dirty: bool,
-    pedals_dirty: bool,
-
-    // Master metronome & tempo sync
-    metronome: MetronomeConfig,
-    metronome_dirty: bool,
-    tap_times: Vec<Instant>,
-
-    // Native chromatic tuner (window + bottom-right live bar)
-    show_tuner_window: bool,
-    live_tuner_enabled: bool,
-    tuner_mode_hz: bool,
-    tuner_a4_hz: f64,
-    tuner_mute: bool,
-    tuner_pre_mute_output_open: bool,
-    tuner_smoothed_cents: f32,
-    tuner_held_pitch: Option<(NativePitchEvent, Instant)>,
-
-    // Optional automated framebuffer capture for visual inspection
+    dual_mode: bool,
     screenshot_path: Option<PathBuf>,
     screenshot_frames: u32,
     screenshot_requested: bool,
 }
 
-impl RigApp {
-    pub fn new(screenshot_path: Option<PathBuf>) -> Self {
-        let controller = RigController::new();
-        let drivers = list_live_rig_drivers();
-        let (input_devices, output_devices) = list_audio_devices();
-        let (bundled_models, bundled_irs) = discover_bundled_assets();
+pub struct RigGuiApp {
+    session: Arc<Mutex<RigSession>>,
+    shutdown: Arc<AtomicBool>,
+    ui: GuiState,
+}
 
-        let default_model = find_asset_by_stem(&bundled_models, "5153")
-            .or_else(|| bundled_models.first().map(|a| a.path.clone()));
-        let default_ir = find_asset_by_stem(&bundled_irs, "mesa")
-            .or_else(|| bundled_irs.first().map(|a| a.path.clone()));
-
-        let chain = vec![
-            ChainBlock::Gate,
-            ChainBlock::Pedal(PedalSlot::new(
-                FIRST_PEDAL_ID,
-                "ts808",
-                Some(PedalPosition::Pre),
-            )),
-            ChainBlock::NamAmp,
-            ChainBlock::CabIr,
-            ChainBlock::Pedal(PedalSlot::new(
-                FIRST_PEDAL_ID + 1,
-                "delay",
-                Some(PedalPosition::Post),
-            )),
-            ChainBlock::Pedal(PedalSlot::new(
-                FIRST_PEDAL_ID + 2,
-                "reverb",
-                Some(PedalPosition::Post),
-            )),
-        ];
-
-        let params = RigParams::default();
-        let metronome = MetronomeConfig::default();
-        controller.set_params(params);
-        controller.set_metronome(metronome);
-        controller.set_tuner_active(true);
-        if let Some(ref m) = default_model {
-            controller.load_model(Some(m.clone()));
-        }
-        if let Some(ref ir) = default_ir {
-            controller.load_ir(Some(ir.clone()));
-        }
-
-        let mut app = Self {
-            controller,
-            params,
-            chain,
-            next_pedal_id: FIRST_PEDAL_ID + 3,
-            selected_id: AMP_NODE_ID,
-            preset_name: "5153 Modern High-Gain".to_string(),
-            drivers,
-            selected_driver: "auto".to_string(),
-            input_devices,
-            output_devices,
-            selected_input_device: None,
-            selected_output_device: None,
-            buffer_frames: 64,
-            input_channel: 0,
-            output_pair: 0,
-            bundled_models,
-            bundled_irs,
-            active_model_path: default_model,
-            active_ir_path: default_ir,
-            status: LiveRigStatus::default(),
-            peak_smoothed: 0.0,
-            last_error: None,
-            toast: None,
-            busy_audio: false,
-            show_audio_settings: false,
-            show_add_pedal: false,
-            insert_index: 2,
-            params_dirty: false,
-            pedals_dirty: true,
-            metronome,
-            metronome_dirty: false,
-            tap_times: Vec::new(),
-            show_tuner_window: false,
-            live_tuner_enabled: true,
-            tuner_mode_hz: false,
-            tuner_a4_hz: 440.0,
-            tuner_mute: false,
-            tuner_pre_mute_output_open: false,
-            tuner_smoothed_cents: 0.0,
-            tuner_held_pitch: None,
-            screenshot_path,
-            screenshot_frames: 0,
-            screenshot_requested: false,
-        };
-        app.sync_pedals_to_engine();
-        app.pedals_dirty = false;
-        app
-    }
-
-    fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
-    }
-
-    fn refresh_devices(&mut self) {
-        self.drivers = list_live_rig_drivers();
-        let (ins, outs) = list_audio_devices();
-        self.input_devices = ins;
-        self.output_devices = outs;
-    }
-
-    fn active_model_label(&self) -> String {
-        self.active_model_path
-            .as_ref()
-            .and_then(|p| {
-                self.bundled_models
-                    .iter()
-                    .find(|a| &a.path == p)
-                    .map(|a| a.label.clone())
-                    .or_else(|| p.file_stem().and_then(|s| s.to_str()).map(String::from))
-            })
-            .unwrap_or_else(|| "Direct (No Amp)".to_string())
-    }
-
-    fn active_ir_label(&self) -> String {
-        self.active_ir_path
-            .as_ref()
-            .and_then(|p| {
-                self.bundled_irs
-                    .iter()
-                    .find(|a| &a.path == p)
-                    .map(|a| a.label.clone())
-                    .or_else(|| p.file_stem().and_then(|s| s.to_str()).map(String::from))
-            })
-            .unwrap_or_else(|| "Safety LP".to_string())
-    }
-
-    /// Recomputes each pedal's Pre/Post position from its index relative to `NamAmp`, then syncs.
-    fn sync_pedals_to_engine(&mut self) {
-        let amp_idx = self
-            .chain
-            .iter()
-            .position(|b| matches!(b, ChainBlock::NamAmp))
-            .unwrap_or(self.chain.len());
-
-        let mut specs = Vec::new();
-        for (idx, block) in self.chain.iter_mut().enumerate() {
-            if let ChainBlock::Pedal(slot) = block {
-                slot.position = if idx < amp_idx {
-                    PedalPosition::Pre
-                } else {
-                    PedalPosition::Post
-                };
-                if slot.enabled {
-                    specs.push(slot.to_engine_spec());
-                }
-            }
-        }
-        self.controller.set_pedals(specs);
-    }
-
-    fn start_audio(&mut self) {
-        self.busy_audio = true;
-        self.last_error = None;
-        let driver = if self.selected_driver == "auto" {
-            None
-        } else {
-            Some(self.selected_driver.clone())
-        };
-        self.controller.start(LiveRigStartConfig {
-            input_device: self.selected_input_device.clone(),
-            output_device: self.selected_output_device.clone(),
-            buffer_frames: self.buffer_frames,
-            input_channel: self.input_channel,
-            output_pair: self.output_pair,
-            driver,
-        });
-    }
-
-    fn stop_audio(&mut self) {
-        self.busy_audio = true;
-        self.controller.stop();
-    }
-
-    fn poll_worker_and_status(&mut self) {
-        for ev in self.controller.drain_events() {
-            match ev {
-                WorkerEvent::Started(Ok(st)) => {
-                    self.busy_audio = false;
-                    if !st.driver_id.is_empty() {
-                        self.selected_driver.clone_from(&st.driver_id);
-                    }
-                    self.status = *st;
-                    self.last_error = None;
-                    self.set_toast("Live rig audio started");
-                }
-                WorkerEvent::Started(Err(err)) => {
-                    self.busy_audio = false;
-                    self.last_error = Some(err);
-                }
-                WorkerEvent::Stopped => {
-                    self.busy_audio = false;
-                    self.status = LiveRigStatus::default();
-                    self.set_toast("Live rig stopped");
-                }
-                WorkerEvent::ModelLoaded { path, result } => match result {
-                    Ok(()) => {
-                        self.active_model_path = path;
-                        self.last_error = None;
-                    }
-                    Err(err) => self.last_error = Some(err),
-                },
-                WorkerEvent::IrLoaded { path, result } => match result {
-                    Ok(()) => {
-                        self.active_ir_path = path;
-                        self.last_error = None;
-                    }
-                    Err(err) => self.last_error = Some(err),
-                },
-                WorkerEvent::PedalsUpdated(Err(err)) => self.last_error = Some(err),
-                WorkerEvent::PedalsUpdated(Ok(())) => {}
-            }
-        }
-
-        self.status = self.controller.status();
-        let peak = self.status.input_peak;
-        if peak >= self.peak_smoothed {
-            self.peak_smoothed = peak;
-        } else {
-            self.peak_smoothed = (self.peak_smoothed * 0.88).max(peak);
-        }
-
-        if self.params_dirty {
-            self.controller.set_params(self.params);
-            self.params_dirty = false;
-        }
-        if self.pedals_dirty {
-            self.sync_pedals_to_engine();
-            self.pedals_dirty = false;
-        }
-        if self.metronome_dirty {
-            self.controller.set_metronome(self.metronome);
-            self.metronome_dirty = false;
-        }
-
-        // Smooth tuner pitch with ~900 ms note hold so the needle glides cleanly.
-        let now = Instant::now();
-        if let Some(p) = self.status.pitch {
-            self.tuner_held_pitch = Some((p, now));
-            let (_, cents, _) = pitch_relative_to_a4(p.frequency, self.tuner_a4_hz);
-            self.tuner_smoothed_cents =
-                self.tuner_smoothed_cents * 0.72 + (cents as f32).clamp(-50.0, 50.0) * 0.28;
-        } else if let Some((_, held_at)) = self.tuner_held_pitch
-            && now.duration_since(held_at) > Duration::from_millis(900)
-        {
-            self.tuner_held_pitch = None;
-            self.tuner_smoothed_cents *= 0.85;
+impl RigGuiApp {
+    pub const fn new(
+        session: Arc<Mutex<RigSession>>,
+        shutdown: Arc<AtomicBool>,
+        screenshot_path: Option<PathBuf>,
+        dual_mode: bool,
+    ) -> Self {
+        Self {
+            session,
+            shutdown,
+            ui: GuiState {
+                show_audio_settings: false,
+                show_add_pedal: false,
+                insert_index: 2,
+                dual_mode,
+                screenshot_path,
+                screenshot_frames: 0,
+                screenshot_requested: false,
+            },
         }
     }
+}
 
+struct GuiFrame<'a> {
+    session: &'a mut RigSession,
+    ui: &'a mut GuiState,
+}
+
+impl Deref for GuiFrame<'_> {
+    type Target = RigSession;
+    fn deref(&self) -> &Self::Target {
+        self.session
+    }
+}
+
+impl DerefMut for GuiFrame<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.session
+    }
+}
+
+impl GuiFrame<'_> {
     fn handle_screenshot_capture(&mut self, ctx: &egui::Context) {
-        let Some(ref out_path) = self.screenshot_path else {
+        let Some(ref out_path) = self.ui.screenshot_path else {
             return;
         };
         let captured = ctx.input(|i| {
@@ -417,9 +137,9 @@ impl RigApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
-        self.screenshot_frames += 1;
-        if self.screenshot_frames >= 4 && !self.screenshot_requested {
-            self.screenshot_requested = true;
+        self.ui.screenshot_frames += 1;
+        if self.ui.screenshot_frames >= 4 && !self.ui.screenshot_requested {
+            self.ui.screenshot_requested = true;
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
         }
         ctx.request_repaint();
@@ -428,114 +148,22 @@ impl RigApp {
     fn apply_grid_action(&mut self, action: GridAction) {
         match action {
             GridAction::Select(id) => self.selected_id = id,
-            GridAction::ToggleBypass(id) => match id {
-                GATE_NODE_ID => {
-                    let off = self.params.input_gate_db <= INPUT_GATE_OFF_DB;
-                    self.params.input_gate_db = if off { -56.0 } else { INPUT_GATE_MIN_DB };
-                    self.params_dirty = true;
-                }
-                AMP_NODE_ID => {
-                    self.params.nam_enabled = !self.params.nam_enabled;
-                    self.params_dirty = true;
-                }
-                CAB_NODE_ID => {
-                    self.params.cab_enabled = !self.params.cab_enabled;
-                    self.params_dirty = true;
-                }
-                pedal_id => {
-                    if let Some(ChainBlock::Pedal(p)) =
-                        self.chain.iter_mut().find(|b| b.id() == pedal_id)
-                    {
-                        p.enabled = !p.enabled;
-                        self.pedals_dirty = true;
-                    }
-                }
-            },
+            GridAction::ToggleBypass(id) => self.toggle_bypass(id),
             GridAction::MoveRelative {
                 dragged_id,
                 target_id,
                 after,
             } => {
-                if dragged_id == target_id {
-                    return;
-                }
-                let Some(from_idx) = self.chain.iter().position(|b| b.id() == dragged_id) else {
-                    return;
-                };
-                let block = self.chain.remove(from_idx);
-                if let Some(to_idx) = self.chain.iter().position(|b| b.id() == target_id) {
-                    let insert_at = if after { to_idx + 1 } else { to_idx };
-                    self.chain.insert(insert_at, block);
-                } else {
-                    self.chain.push(block);
-                }
+                self.move_relative(dragged_id, target_id, after);
                 self.selected_id = dragged_id;
-                self.pedals_dirty = true;
             }
-            GridAction::StepOrder { id, delta } => {
-                let Some(idx) = self.chain.iter().position(|b| b.id() == id) else {
-                    return;
-                };
-                let next = idx.saturating_add_signed(delta);
-                if next < self.chain.len() && next != idx {
-                    self.chain.swap(idx, next);
-                    self.pedals_dirty = true;
-                }
-            }
-            GridAction::RemovePedal(id) => {
-                self.chain
-                    .retain(|b| !matches!(b, ChainBlock::Pedal(p) if p.id == id));
-                if self.selected_id == id {
-                    self.selected_id = AMP_NODE_ID;
-                }
-                self.pedals_dirty = true;
-            }
+            GridAction::StepOrder { id, delta } => self.step_order(id, delta),
+            GridAction::RemovePedal(id) => self.remove_pedal(id),
             GridAction::OpenAddAt(idx) => {
-                self.insert_index = idx.min(self.chain.len());
-                self.show_add_pedal = true;
+                self.ui.insert_index = idx.min(self.chain.len());
+                self.ui.show_add_pedal = true;
             }
         }
-    }
-
-    fn load_starter_rig(
-        &mut self,
-        name: &str,
-        model_stem: &str,
-        ir_stem: &str,
-        pre: &[&str],
-        post: &[&str],
-    ) {
-        self.preset_name = name.to_string();
-        if let Some(m) = find_asset_by_stem(&self.bundled_models, model_stem) {
-            self.controller.load_model(Some(m));
-        }
-        if let Some(ir) = find_asset_by_stem(&self.bundled_irs, ir_stem) {
-            self.controller.load_ir(Some(ir));
-        }
-        self.chain.clear();
-        self.chain.push(ChainBlock::Gate);
-        for &k in pre {
-            let id = self.next_pedal_id;
-            self.next_pedal_id += 1;
-            self.chain.push(ChainBlock::Pedal(PedalSlot::new(
-                id,
-                k,
-                Some(PedalPosition::Pre),
-            )));
-        }
-        self.chain.push(ChainBlock::NamAmp);
-        self.chain.push(ChainBlock::CabIr);
-        for &k in post {
-            let id = self.next_pedal_id;
-            self.next_pedal_id += 1;
-            self.chain.push(ChainBlock::Pedal(PedalSlot::new(
-                id,
-                k,
-                Some(PedalPosition::Post),
-            )));
-        }
-        self.selected_id = AMP_NODE_ID;
-        self.pedals_dirty = true;
     }
 
     fn save_preset_dialog(&mut self) {
@@ -546,30 +174,12 @@ impl RigApp {
         else {
             return;
         };
-        let pedals: Vec<PedalSlot> = self
-            .chain
-            .iter()
-            .filter_map(|b| match b {
-                ChainBlock::Pedal(p) => Some(p.clone()),
-                _ => None,
-            })
-            .collect();
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("Preset")
             .to_string();
-        let preset = RigPresetFile {
-            name: name.clone(),
-            params: self.params,
-            pedals,
-            model_path: self.active_model_path.clone(),
-            ir_path: self.active_ir_path.clone(),
-            metronome: MetronomeConfig {
-                playing: false,
-                ..self.metronome
-            },
-        };
+        let preset = self.build_preset(name.clone());
         match serde_json::to_string_pretty(&preset)
             .map_err(|e| format!("Serialize error: {e}"))
             .and_then(|json| std::fs::write(&path, json).map_err(|e| format!("Write error: {e}")))
@@ -593,63 +203,37 @@ impl RigApp {
             .map_err(|e| format!("Read error: {e}"))
             .and_then(|s| serde_json::from_str::<RigPresetFile>(&s).map_err(|e| format!("{e}")))
         {
-            Ok(preset) => {
-                self.preset_name.clone_from(&preset.name);
-                self.params = preset.params;
-                self.chain.clear();
-                self.chain.push(ChainBlock::Gate);
-                for p in preset
-                    .pedals
-                    .iter()
-                    .filter(|p| p.position == PedalPosition::Pre)
-                {
-                    self.chain.push(ChainBlock::Pedal(p.clone()));
-                }
-                self.chain.push(ChainBlock::NamAmp);
-                self.chain.push(ChainBlock::CabIr);
-                for p in preset
-                    .pedals
-                    .iter()
-                    .filter(|p| p.position == PedalPosition::Post)
-                {
-                    self.chain.push(ChainBlock::Pedal(p.clone()));
-                }
-                self.next_pedal_id = self
-                    .chain
-                    .iter()
-                    .map(ChainBlock::id)
-                    .max()
-                    .unwrap_or(FIRST_PEDAL_ID)
-                    .saturating_add(1);
-                self.selected_id = AMP_NODE_ID;
-                self.metronome = MetronomeConfig {
-                    playing: false,
-                    ..preset.metronome.sanitized()
-                };
-                self.params_dirty = true;
-                self.pedals_dirty = true;
-                self.metronome_dirty = true;
-                self.controller.load_model(preset.model_path);
-                self.controller.load_ir(preset.ir_path);
-                self.set_toast(format!("Loaded preset '{}'", preset.name));
-            }
+            Ok(preset) => self.apply_preset(preset),
             Err(err) => self.last_error = Some(format!("Failed to load preset: {err}")),
         }
     }
 }
 
-impl eframe::App for RigApp {
+impl eframe::App for RigGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_worker_and_status();
-        self.handle_screenshot_capture(ctx);
+        if self.shutdown.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        let Ok(mut guard) = self.session.lock() else {
+            return;
+        };
+        let mut frame = GuiFrame {
+            session: &mut guard,
+            ui: &mut self.ui,
+        };
+        frame.poll();
+        frame.handle_screenshot_capture(ctx);
 
-        if self.status.running || self.busy_audio {
+        if frame.status.running || frame.busy_audio {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if frame.ui.dual_mode {
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
 
-        self.render_top_bar(ctx);
-        self.render_metronome_bar(ctx);
-        self.render_bottom_deck(ctx);
+        frame.render_top_bar(ctx);
+        frame.render_metronome_bar(ctx);
+        frame.render_bottom_deck(ctx);
 
         egui::CentralPanel::default()
             .frame(
@@ -658,28 +242,32 @@ impl eframe::App for RigApp {
                     .inner_margin(Margin::same(16)),
             )
             .show(ctx, |ui| {
-                if let Some(ref err) = self.last_error.clone() {
-                    self.render_error_banner(ui, err);
+                if let Some(ref err) = frame.last_error.clone() {
+                    frame.render_error_banner(ui, err);
                     ui.add_space(10.0);
                 }
-                if self.status.running
-                    && !self.status.output_open
-                    && !self.status.input_is_interface
+                if frame.status.running
+                    && !frame.status.output_open
+                    && !frame.status.input_is_interface
                 {
-                    self.render_feedback_safety_banner(ui);
+                    frame.render_feedback_safety_banner(ui);
                     ui.add_space(10.0);
                 }
 
-                self.render_unified_grid(ui);
+                frame.render_unified_grid(ui);
             });
 
-        self.render_audio_settings_window(ctx);
-        self.render_add_pedal_window(ctx);
-        self.render_tuner_window(ctx);
+        frame.render_audio_settings_window(ctx);
+        frame.render_add_pedal_window(ctx);
+        frame.render_tuner_window(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown.store(true, Ordering::Relaxed);
     }
 }
 
-impl RigApp {
+impl GuiFrame<'_> {
     #[expect(
         clippy::too_many_lines,
         reason = "Top header bar containing power, meter, preset menu, master out, and telemetry"
@@ -736,7 +324,31 @@ impl RigApp {
 
                     ui.add_space(4.0);
                     ui.label(RichText::new("IN").monospace().size(10.0).color(TEXT_MUTED));
-                    input_meter_bar(ui, self.peak_smoothed, 128.0, 12.0);
+                    input_meter_bar(ui, self.peak_smoothed, 112.0, 12.0);
+                    ui.separator();
+
+                    let cpu_col = if self.cpu_smoothed >= 80.0 {
+                        ACCENT_RED
+                    } else if self.cpu_smoothed >= 50.0 {
+                        ACCENT_AMBER
+                    } else if self.status.running {
+                        ACCENT_GREEN
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.label(
+                        RichText::new("DSP")
+                            .monospace()
+                            .size(10.0)
+                            .color(TEXT_MUTED),
+                    );
+                    dsp_cpu_meter_bar(ui, self.cpu_smoothed, self.cpu_peak_hold, 68.0, 12.0);
+                    ui.label(
+                        RichText::new(format!("{:4.1}%", self.cpu_smoothed))
+                            .monospace()
+                            .size(10.5)
+                            .color(cpu_col),
+                    );
                     ui.separator();
 
                     // Preset selector pill
@@ -791,22 +403,29 @@ impl RigApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Audio").clicked() {
                             self.refresh_devices();
-                            self.show_audio_settings = !self.show_audio_settings;
+                            self.ui.show_audio_settings = !self.ui.show_audio_settings;
                         }
 
-                        // Compact Master Output slider right in top bar
+                        // Compact Master Output slider right in top bar (0%..150%, default 80%)
                         let mut vol_pct = self.params.volume * 100.0;
                         ui.label(
                             RichText::new(format!("{vol_pct:.0}%"))
                                 .monospace()
                                 .size(10.5)
-                                .color(TEXT_SECONDARY),
+                                .color(if vol_pct > 100.5 {
+                                    ACCENT_AMBER
+                                } else {
+                                    TEXT_SECONDARY
+                                }),
                         );
                         if ui
                             .add(
-                                egui::Slider::new(&mut vol_pct, 0.0..=100.0)
+                                egui::Slider::new(&mut vol_pct, 0.0..=150.0)
                                     .show_value(false)
                                     .trailing_fill(true),
+                            )
+                            .on_hover_text(
+                                "Master output volume (0%–150%, double-click or set 80% default)",
                             )
                             .changed()
                         {
@@ -843,7 +462,18 @@ impl RigApp {
             });
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Responsive wrapping multi-row signal grid with IN/OUT endpoints, tiles, and empty slots"
+    )]
     fn render_unified_grid(&mut self, ui: &mut Ui) {
+        enum GridItem {
+            InEndpoint,
+            Block(usize),
+            EmptySlot(usize),
+            OutEndpoint,
+        }
+
         let mut actions: Vec<GridAction> = Vec::new();
         let amp_label = self.active_model_label();
         let ir_label = self.active_ir_label();
@@ -869,8 +499,8 @@ impl RigApp {
                         .iter()
                         .position(|b| matches!(b, ChainBlock::NamAmp))
                         .unwrap_or(self.chain.len());
-                    self.insert_index = amp_pos;
-                    self.show_add_pedal = true;
+                    self.ui.insert_index = amp_pos;
+                    self.ui.show_add_pedal = true;
                 }
             });
         });
@@ -886,52 +516,105 @@ impl RigApp {
 
         grid_frame.show(ui, |ui| {
             paint_grid_backdrop(ui, ui.max_rect());
-            let avail_h = ui.available_height().max(116.0);
-            let top_pad = ((avail_h - 102.0) * 0.5).max(4.0);
-            ui.add_space(top_pad);
+            let avail_w = (ui.available_width() - 12.0).max(240.0);
+            let gap_x = 14.0_f32;
+            let target_tile_w = 148.0_f32;
+            // Responsive wrapping rows/cols across the full viewport width (no hard 8-col cap)
+            let cols = ((avail_w + gap_x) / (target_tile_w + gap_x))
+                .floor()
+                .max(2.0) as usize;
+            let tile_w =
+                ((avail_w - (cols.saturating_sub(1) as f32) * gap_x) / cols as f32).max(108.0);
 
-            ScrollArea::horizontal()
+            let chain_len = self.chain.len();
+            // Default to 2 full rows; once filled, grow by 1 cell so '+' stays before OUT
+            let min_cells = cols * 2;
+            let needed_cells = 1 + chain_len + 1 + 1;
+            let total_cells = min_cells.max(needed_cells).min(34);
+            let empty_count = total_cells.saturating_sub(chain_len + 2);
+
+            let mut items = Vec::with_capacity(total_cells);
+            items.push(GridItem::InEndpoint);
+            for idx in 0..chain_len {
+                items.push(GridItem::Block(idx));
+            }
+            for _ in 0..empty_count {
+                items.push(GridItem::EmptySlot(chain_len));
+            }
+            items.push(GridItem::OutEndpoint);
+
+            ScrollArea::vertical()
                 .id_salt("qc_grid_scroll")
-                .auto_shrink([false, true])
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-
-                        // IN endpoint
-                        let in_sub = format!("CH {}", self.input_channel + 1);
-                        if cortex_endpoint_node(ui, "IN", &in_sub, ACCENT_AMBER).clicked() {
-                            actions.push(GridAction::Select(GATE_NODE_ID));
-                        }
-                        cortex_wire(ui, 18.0);
-
-                        // Unified chain blocks
-                        let chain_len = self.chain.len();
-                        for idx in 0..chain_len {
-                            let block = &self.chain[idx];
-                            self.render_grid_block(ui, block, &amp_label, &ir_label, &mut actions);
-                            cortex_wire(ui, 16.0);
-                        }
-
-                        // Empty "+" slot at end of chain
-                        if cortex_empty_slot(ui).clicked() {
-                            actions.push(GridAction::OpenAddAt(chain_len));
-                        }
-                        cortex_wire(ui, 18.0);
-
-                        // OUT endpoint
-                        let out_sub = format!(
-                            "OUT {}-{}",
-                            self.output_pair * 2 + 1,
-                            self.output_pair * 2 + 2
-                        );
-                        if cortex_endpoint_node(ui, "OUT", &out_sub, ACCENT_GREEN).clicked() {
-                            self.refresh_devices();
-                            self.show_audio_settings = true;
-                        }
-                    });
+                    ui.spacing_mut().item_spacing.y = 14.0;
+                    let total_items = items.len();
+                    for (row_idx, row_slice) in items.chunks(cols).enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            for (col_idx, item) in row_slice.iter().enumerate() {
+                                let global_idx = row_idx * cols + col_idx;
+                                match *item {
+                                    GridItem::InEndpoint => {
+                                        let in_sub = format!("CH {}", self.input_channel + 1);
+                                        if cortex_endpoint_node(
+                                            ui,
+                                            tile_w,
+                                            "IN",
+                                            &in_sub,
+                                            ACCENT_AMBER,
+                                        )
+                                        .on_hover_text("Click to configure input device & channel")
+                                        .clicked()
+                                        {
+                                            self.refresh_devices();
+                                            self.ui.show_audio_settings = true;
+                                        }
+                                    }
+                                    GridItem::Block(idx) => {
+                                        let block = &self.chain[idx];
+                                        self.render_grid_block(
+                                            ui,
+                                            tile_w,
+                                            block,
+                                            &amp_label,
+                                            &ir_label,
+                                            &mut actions,
+                                        );
+                                    }
+                                    GridItem::EmptySlot(insert_at) => {
+                                        if cortex_empty_slot(ui, tile_w).clicked() {
+                                            actions.push(GridAction::OpenAddAt(insert_at));
+                                        }
+                                    }
+                                    GridItem::OutEndpoint => {
+                                        let out_sub = format!(
+                                            "OUT {}-{}",
+                                            self.output_pair * 2 + 1,
+                                            self.output_pair * 2 + 2
+                                        );
+                                        if cortex_endpoint_node(
+                                            ui,
+                                            tile_w,
+                                            "OUT",
+                                            &out_sub,
+                                            ACCENT_GREEN,
+                                        )
+                                        .on_hover_text("Click to configure output device & pair")
+                                        .clicked()
+                                        {
+                                            self.refresh_devices();
+                                            self.ui.show_audio_settings = true;
+                                        }
+                                    }
+                                }
+                                if col_idx + 1 < row_slice.len() && global_idx + 1 < total_items {
+                                    cortex_wire(ui, gap_x);
+                                }
+                            }
+                        });
+                    }
                 });
-
-            ui.add_space(top_pad);
         });
 
         for act in actions {
@@ -946,6 +629,7 @@ impl RigApp {
     fn render_grid_block(
         &self,
         ui: &mut Ui,
+        tile_w: f32,
         block: &ChainBlock,
         amp_label: &str,
         ir_label: &str,
@@ -1031,7 +715,7 @@ impl RigApp {
                     },
                     title: def.name,
                     subtitle: pedal_sync_sub.as_deref().unwrap_or(def.brand),
-                    accent: def.tile_accent(),
+                    accent: rgb(def.tile_accent()),
                     icon,
                     enabled: slot.enabled,
                     selected,
@@ -1040,7 +724,7 @@ impl RigApp {
             }
         };
 
-        let inter = cortex_grid_tile(ui, id, &spec);
+        let inter = cortex_grid_tile(ui, tile_w, id, &spec);
         if inter.clicked_bypass {
             actions.push(GridAction::ToggleBypass(id));
         } else if inter.clicked_select {
@@ -1107,83 +791,6 @@ impl RigApp {
                 after,
             });
         }
-    }
-
-    fn handle_tap_tempo(&mut self) {
-        let now = Instant::now();
-        if let Some(&last) = self.tap_times.last()
-            && now.duration_since(last).as_secs_f64() > 2.0
-        {
-            self.tap_times.clear();
-        }
-        self.tap_times.push(now);
-        if self.tap_times.len() > 6 {
-            self.tap_times.remove(0);
-        }
-        if self.tap_times.len() >= 2 {
-            let intervals: Vec<f64> = self
-                .tap_times
-                .windows(2)
-                .map(|w| w[1].duration_since(w[0]).as_secs_f64())
-                .filter(|&d| d > 0.15 && d < 2.2)
-                .collect();
-            if !intervals.is_empty() {
-                let avg = intervals.iter().sum::<f64>() / intervals.len() as f64;
-                let bpm = (60.0 / avg).clamp(MIN_BPM, MAX_BPM).round();
-                if (bpm - self.metronome.bpm).abs() >= 0.5 {
-                    self.metronome.bpm = bpm;
-                    self.metronome_dirty = true;
-                }
-            }
-        }
-    }
-
-    fn count_synced_pedals(&self) -> usize {
-        self.chain
-            .iter()
-            .filter(|b| match b {
-                ChainBlock::Pedal(slot) => {
-                    slot.enabled
-                        && pedal_sync_meta(&slot.kind).is_some()
-                        && slot.params.get("sync").copied().unwrap_or(0.0) >= 0.5
-                }
-                _ => false,
-            })
-            .count()
-    }
-
-    fn sync_tuner_active(&self) {
-        self.controller
-            .set_tuner_active(self.live_tuner_enabled || self.show_tuner_window);
-    }
-
-    fn set_tuner_mute(&mut self, mute: bool) {
-        if mute == self.tuner_mute {
-            return;
-        }
-        self.tuner_mute = mute;
-        if mute {
-            self.tuner_pre_mute_output_open = self.status.output_open;
-            if self.status.running {
-                self.controller.set_output_open(false);
-            }
-        } else if self.status.running && self.tuner_pre_mute_output_open {
-            self.controller.set_output_open(true);
-        }
-    }
-
-    fn active_tuner_readout(&self) -> Option<(&'static str, f64, f64, f32, bool)> {
-        let (ev, _) = self.tuner_held_pitch?;
-        let (midi, cents, target_hz) = pitch_relative_to_a4(ev.frequency, self.tuner_a4_hz);
-        let smooth = self.tuner_smoothed_cents.clamp(-50.0, 50.0);
-        let in_tune = cents.abs() <= 2.0 && smooth.abs() <= 2.0;
-        Some((
-            midi_note_name(midi),
-            ev.frequency,
-            target_hz,
-            smooth,
-            in_tune,
-        ))
     }
 
     #[expect(
@@ -1439,7 +1046,7 @@ impl RigApp {
                     .monospace()
                     .strong()
                     .size(10.0)
-                    .color(if self.show_tuner_window {
+                    .color(if self.tuner_modal_open {
                         ACCENT_CYAN
                     } else {
                         TEXT_SECONDARY
@@ -1448,7 +1055,7 @@ impl RigApp {
             .fill(BG_ELEVATED)
             .stroke(Stroke::new(
                 1.0_f32,
-                if self.show_tuner_window {
+                if self.tuner_modal_open {
                     ACCENT_CYAN
                 } else {
                     BORDER_DIM
@@ -1457,8 +1064,8 @@ impl RigApp {
             .corner_radius(ctrl_r)
             .min_size(Vec2::new(56.0, ctrl_h));
             if ui.add(btn).on_hover_text("Open Chromatic Tuner").clicked() {
-                self.show_tuner_window = !self.show_tuner_window;
-                if !self.show_tuner_window {
+                self.tuner_modal_open = !self.tuner_modal_open;
+                if !self.tuner_modal_open {
                     self.set_tuner_mute(false);
                 }
                 self.sync_tuner_active();
@@ -1468,14 +1075,14 @@ impl RigApp {
 
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(118.0, ctrl_h), Sense::click());
         let p = ui.painter();
-        let bg = if self.show_tuner_window {
+        let bg = if self.tuner_modal_open {
             Color32::from_rgb(20, 32, 40)
         } else if resp.hovered() {
             BG_ELEVATED
         } else {
             Color32::from_rgb(16, 17, 20)
         };
-        let border = if self.show_tuner_window {
+        let border = if self.tuner_modal_open {
             ACCENT_CYAN
         } else if resp.hovered() {
             Color32::from_rgb(76, 82, 92)
@@ -1492,8 +1099,8 @@ impl RigApp {
 
         let readout = self.active_tuner_readout();
         let (note_str, note_color) = match readout {
-            Some((name, _, _, _, true)) => (name, ACCENT_GREEN),
-            Some((name, _, _, _, false)) => (name, TEXT_PRIMARY),
+            Some(r) if r.in_tune => (r.note_name, ACCENT_GREEN),
+            Some(r) => (r.note_name, TEXT_PRIMARY),
             None => ("--", TEXT_MUTED),
         };
 
@@ -1546,7 +1153,7 @@ impl RigApp {
             4.2,
             Stroke::new(
                 1.2_f32,
-                if readout.is_some_and(|r| r.4) {
+                if readout.is_some_and(|r| r.in_tune) {
                     ACCENT_GREEN
                 } else {
                     Color32::from_rgb(148, 154, 166)
@@ -1555,7 +1162,9 @@ impl RigApp {
         );
 
         // Live sliding pitch indicator dot (always visible, including right inside center ring)
-        if let Some((_, _, _, smooth_cents, in_tune)) = readout {
+        if let Some(r) = readout {
+            let smooth_cents = r.smoothed_cents;
+            let in_tune = r.in_tune;
             let norm = (smooth_cents / 50.0).clamp(-1.0, 1.0);
             let dot_x = track_mid + norm * track_half;
             let dot_color = if in_tune {
@@ -1572,8 +1181,8 @@ impl RigApp {
             .on_hover_text("Live Tuner — click to open Tuner window")
             .clicked()
         {
-            self.show_tuner_window = !self.show_tuner_window;
-            if !self.show_tuner_window {
+            self.tuner_modal_open = !self.tuner_modal_open;
+            if !self.tuner_modal_open {
                 self.set_tuner_mute(false);
             }
             self.sync_tuner_active();
@@ -1585,7 +1194,7 @@ impl RigApp {
         reason = "Floating NeuralDSP-style chromatic tuner window with custom header, horizontal gauge, mode toggle, live switch, and A4 calibration"
     )]
     fn render_tuner_window(&mut self, ctx: &egui::Context) {
-        if !self.show_tuner_window {
+        if !self.tuner_modal_open {
             return;
         }
 
@@ -1765,7 +1374,14 @@ impl RigApp {
 
                 // Center note circle
                 let (ring_color, fill_color, note_text, sub_text) = match readout {
-                    Some((name, freq, target_hz, smooth_cents, in_tune)) => {
+                    Some(r) => {
+                        let (name, freq, target_hz, smooth_cents, in_tune) = (
+                            r.note_name,
+                            r.frequency,
+                            r.target_hz,
+                            r.smoothed_cents,
+                            r.in_tune,
+                        );
                         let ring = if in_tune {
                             ACCENT_GREEN
                         } else if smooth_cents.abs() <= 10.0 {
@@ -1806,7 +1422,9 @@ impl RigApp {
                 );
 
                 // High-contrast sliding cursor: always visible across -50..+50 including inside the center circle
-                if let Some((_, _, _, smooth_cents, in_tune)) = readout {
+                if let Some(r) = readout {
+                    let smooth_cents = r.smoothed_cents;
+                    let in_tune = r.in_tune;
                     let norm = (smooth_cents / 50.0).clamp(-1.0, 1.0);
                     let marker_x = track_mid + norm * ((track_right - track_left) * 0.5);
                     let col = if in_tune {
@@ -1861,7 +1479,7 @@ impl RigApp {
                     egui::Align2::CENTER_CENTER,
                     sub_text,
                     egui::FontId::monospace(11.0),
-                    if readout.is_some_and(|r| r.4) {
+                    if readout.is_some_and(|r| r.in_tune) {
                         ACCENT_GREEN
                     } else {
                         TEXT_MUTED
@@ -1972,10 +1590,11 @@ impl RigApp {
             });
 
         if toggle_mute {
-            self.set_tuner_mute(!self.tuner_mute);
+            let next_mute = !self.tuner_mute;
+            self.set_tuner_mute(next_mute);
         }
         if close_requested {
-            self.show_tuner_window = false;
+            self.tuner_modal_open = false;
             self.set_tuner_mute(false);
             self.sync_tuner_active();
         }
@@ -2423,6 +2042,7 @@ impl RigApp {
     )]
     fn render_pedal_deck(&mut self, ui: &mut Ui, pedal_id: u64) {
         let mut pending: Option<GridAction> = None;
+        let mut dirty = false;
         let master_bpm = self.metronome.bpm;
         let master_ts = self.metronome.time_sig;
 
@@ -2437,7 +2057,7 @@ impl RigApp {
             sync_meta.is_some() && slot.params.get("sync").copied().unwrap_or(0.0) >= 0.5;
 
         ui.horizontal(|ui| {
-            led_dot(ui, slot.enabled, def.tile_accent(), 4.5);
+            led_dot(ui, slot.enabled, rgb(def.tile_accent()), 4.5);
             ui.label(
                 RichText::new(format!("{} {} ({})", def.brand, def.name, def.model_code))
                     .strong()
@@ -2474,7 +2094,7 @@ impl RigApp {
                     slot.params
                         .entry("syncDiv".to_string())
                         .or_insert(default_div.as_index() as f64);
-                    self.pedals_dirty = true;
+                    dirty = true;
                 }
             }
 
@@ -2498,12 +2118,12 @@ impl RigApp {
                     ui,
                     slot.enabled,
                     if slot.enabled { "ENGAGED" } else { "BYPASSED" },
-                    def.tile_accent(),
+                    rgb(def.tile_accent()),
                 )
                 .clicked()
                 {
                     slot.enabled = !slot.enabled;
-                    self.pedals_dirty = true;
+                    dirty = true;
                 }
             });
         });
@@ -2512,7 +2132,7 @@ impl RigApp {
         ui.horizontal(|ui| {
             let style = KnobStyle {
                 accent: if slot.enabled {
-                    def.tile_accent()
+                    rgb(def.tile_accent())
                 } else {
                     TEXT_MUTED
                 },
@@ -2553,7 +2173,7 @@ impl RigApp {
                     .changed()
                     {
                         *div_entry = idx_f.round();
-                        self.pedals_dirty = true;
+                        dirty = true;
                     }
 
                     let active_dur = NoteDuration::from_index(div_entry.round().max(0.0) as usize);
@@ -2576,7 +2196,7 @@ impl RigApp {
                                         .changed()
                                     {
                                         *div_entry = dur.as_index() as f64;
-                                        self.pedals_dirty = true;
+                                        dirty = true;
                                     }
                                 }
                             });
@@ -2621,11 +2241,14 @@ impl RigApp {
                 )
                 .changed()
                 {
-                    self.pedals_dirty = true;
+                    dirty = true;
                 }
             }
         });
 
+        if dirty {
+            self.pedals_dirty = true;
+        }
         if let Some(act) = pending {
             self.apply_grid_action(act);
         }
@@ -2680,10 +2303,10 @@ impl RigApp {
         reason = "Audio settings modal mirroring web UI LiveInputPanel driver/device/channel/buffer controls"
     )]
     fn render_audio_settings_window(&mut self, ctx: &egui::Context) {
-        if !self.show_audio_settings {
+        if !self.ui.show_audio_settings {
             return;
         }
-        let mut open = self.show_audio_settings;
+        let mut open = self.ui.show_audio_settings;
         let mut reopen_needed = false;
 
         let asio_drivers: Vec<LiveRigDriverOption> = self
@@ -2787,10 +2410,10 @@ impl RigApp {
                                     {
                                         reopen_needed = true;
                                     }
-                                    for dev in &self.input_devices {
+                                    for dev in &self.session.input_devices {
                                         if ui
                                             .selectable_value(
-                                                &mut self.selected_input_device,
+                                                &mut self.session.selected_input_device,
                                                 Some(dev.clone()),
                                                 dev,
                                             )
@@ -2821,10 +2444,10 @@ impl RigApp {
                                     {
                                         reopen_needed = true;
                                     }
-                                    for dev in &self.output_devices {
+                                    for dev in &self.session.output_devices {
                                         if ui
                                             .selectable_value(
-                                                &mut self.selected_output_device,
+                                                &mut self.session.selected_output_device,
                                                 Some(dev.clone()),
                                                 dev,
                                             )
@@ -2957,14 +2580,14 @@ impl RigApp {
         if reopen_needed && self.status.running {
             self.start_audio();
         }
-        self.show_audio_settings = open;
+        self.ui.show_audio_settings = open;
     }
 
     fn render_add_pedal_window(&mut self, ctx: &egui::Context) {
-        if !self.show_add_pedal {
+        if !self.ui.show_add_pedal {
             return;
         }
-        let mut open = self.show_add_pedal;
+        let mut open = self.ui.show_add_pedal;
         let mut added_kind: Option<&'static str> = None;
 
         egui::Window::new("Add Pedal to Chain")
@@ -2987,7 +2610,7 @@ impl RigApp {
                                     .size(11.5),
                             )
                             .fill(BG_ELEVATED)
-                            .stroke(Stroke::new(1.2_f32, def.tile_accent()))
+                            .stroke(Stroke::new(1.2_f32, rgb(def.tile_accent())))
                             .min_size(Vec2::new(146.0, 28.0));
                             if ui.add(btn).clicked() {
                                 added_kind = Some(def.kind);
@@ -2999,27 +2622,10 @@ impl RigApp {
             });
 
         if let Some(kind) = added_kind {
-            let id = self.next_pedal_id;
-            self.next_pedal_id += 1;
-            let idx = self.insert_index.min(self.chain.len());
-            self.chain
-                .insert(idx, ChainBlock::Pedal(PedalSlot::new(id, kind, None)));
-            self.selected_id = id;
-            self.pedals_dirty = true;
+            let idx = self.ui.insert_index;
+            self.add_pedal_at(kind, idx);
             open = false;
         }
-        self.show_add_pedal = open;
+        self.ui.show_add_pedal = open;
     }
-}
-
-fn find_asset_by_stem(assets: &[DiscoveredAsset], stem: &str) -> Option<PathBuf> {
-    assets
-        .iter()
-        .find(|a| {
-            a.path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s == stem)
-        })
-        .map(|a| a.path.clone())
 }

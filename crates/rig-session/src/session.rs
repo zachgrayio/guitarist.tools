@@ -1,0 +1,767 @@
+//! Shared headless view-model (`RigSession`) driving both `egui` and `ratatui` frontends.
+//!
+//! When both UIs run in the same process (`rig --both`), they share an `Arc<Mutex<RigSession>>`
+//! backed by a single `LiveRigEngine` (one exclusive ASIO/WASAPI handle). Every mutation bumps
+//! `revision` so sibling UIs reflect edits immediately on the next frame.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use rig_core::devices::list_audio_devices;
+use rig_core::metronome::{MAX_BPM, MIN_BPM, MetronomeConfig, NoteDuration};
+use rig_core::pitch::{NativePitchEvent, midi_note_name, pitch_relative_to_a4};
+use rig_core::rig::chain::RigParams;
+use rig_core::rig::engine::{
+    LiveRigDriverOption, LiveRigStartConfig, LiveRigStatus, list_live_rig_drivers,
+};
+use rig_core::rig::gate::{INPUT_GATE_MIN_DB, INPUT_GATE_OFF_DB};
+
+use crate::catalog::{
+    DiscoveredAsset, PedalPosition, PedalSlot, RigPresetFile, discover_bundled_assets,
+    find_asset_by_stem, pedal_sync_meta,
+};
+use crate::worker::{RigController, WorkerEvent};
+
+pub const BUFFER_SIZES: &[u32] = &[8, 16, 32, 64, 128, 256];
+pub const GATE_NODE_ID: u64 = 1;
+pub const AMP_NODE_ID: u64 = 2;
+pub const CAB_NODE_ID: u64 = 3;
+pub const FIRST_PEDAL_ID: u64 = 10;
+
+#[derive(Debug, Clone)]
+pub enum ChainBlock {
+    Gate,
+    NamAmp,
+    CabIr,
+    Pedal(PedalSlot),
+}
+
+impl ChainBlock {
+    pub const fn id(&self) -> u64 {
+        match self {
+            Self::Gate => GATE_NODE_ID,
+            Self::NamAmp => AMP_NODE_ID,
+            Self::CabIr => CAB_NODE_ID,
+            Self::Pedal(p) => p.id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TunerReadout {
+    pub note_name: &'static str,
+    pub frequency: f64,
+    pub target_hz: f64,
+    pub smoothed_cents: f32,
+    pub in_tune: bool,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Headless session tracks independent audio busy, dirty-sync, and tuner flags"
+)]
+pub struct RigSession {
+    pub controller: RigController,
+    pub params: RigParams,
+    pub chain: Vec<ChainBlock>,
+    pub next_pedal_id: u64,
+    pub selected_id: u64,
+    pub preset_name: String,
+    pub revision: u64,
+
+    // Audio routing
+    pub drivers: Vec<LiveRigDriverOption>,
+    pub selected_driver: String,
+    pub input_devices: Vec<String>,
+    pub output_devices: Vec<String>,
+    pub selected_input_device: Option<String>,
+    pub selected_output_device: Option<String>,
+    pub buffer_frames: u32,
+    pub input_channel: u32,
+    pub output_pair: u32,
+
+    // Bundled & active NAM/IR assets
+    pub bundled_models: Vec<DiscoveredAsset>,
+    pub bundled_irs: Vec<DiscoveredAsset>,
+    pub active_model_path: Option<PathBuf>,
+    pub active_ir_path: Option<PathBuf>,
+
+    // Live telemetry & status
+    pub status: LiveRigStatus,
+    pub peak_smoothed: f32,
+    pub cpu_smoothed: f32,
+    pub cpu_peak_hold: f32,
+    pub last_error: Option<String>,
+    pub toast: Option<(String, Instant)>,
+    pub busy_audio: bool,
+    pub params_dirty: bool,
+    pub pedals_dirty: bool,
+
+    // Master metronome & tempo sync
+    pub metronome: MetronomeConfig,
+    pub metronome_dirty: bool,
+    pub tap_times: Vec<Instant>,
+
+    // Native chromatic tuner
+    pub live_tuner_enabled: bool,
+    pub tuner_modal_open: bool,
+    pub tuner_mode_hz: bool,
+    pub tuner_a4_hz: f64,
+    pub tuner_mute: bool,
+    pub tuner_pre_mute_output_open: bool,
+    pub tuner_smoothed_cents: f32,
+    pub tuner_held_pitch: Option<(NativePitchEvent, Instant)>,
+}
+
+impl Default for RigSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RigSession {
+    pub fn new() -> Self {
+        let controller = RigController::new();
+        let drivers = list_live_rig_drivers();
+        let (input_devices, output_devices) = list_audio_devices();
+        let (bundled_models, bundled_irs) = discover_bundled_assets();
+
+        let default_model = find_asset_by_stem(&bundled_models, "5153")
+            .or_else(|| bundled_models.first().map(|a| a.path.clone()));
+        let default_ir = find_asset_by_stem(&bundled_irs, "mesa")
+            .or_else(|| bundled_irs.first().map(|a| a.path.clone()));
+
+        let chain = vec![
+            ChainBlock::Gate,
+            ChainBlock::Pedal(PedalSlot::new(
+                FIRST_PEDAL_ID,
+                "ts808",
+                Some(PedalPosition::Pre),
+            )),
+            ChainBlock::NamAmp,
+            ChainBlock::CabIr,
+            ChainBlock::Pedal(PedalSlot::new(
+                FIRST_PEDAL_ID + 1,
+                "delay",
+                Some(PedalPosition::Post),
+            )),
+            ChainBlock::Pedal(PedalSlot::new(
+                FIRST_PEDAL_ID + 2,
+                "reverb",
+                Some(PedalPosition::Post),
+            )),
+        ];
+
+        if let Some(ref m) = default_model {
+            controller.load_model(Some(m.clone()));
+        }
+        if let Some(ref ir) = default_ir {
+            controller.load_ir(Some(ir.clone()));
+        }
+
+        let params = RigParams::default();
+        controller.set_params(params);
+        let metronome = MetronomeConfig::default();
+        controller.set_metronome(metronome);
+        controller.set_tuner_active(true);
+
+        let mut session = Self {
+            controller,
+            params,
+            chain,
+            next_pedal_id: FIRST_PEDAL_ID + 3,
+            selected_id: AMP_NODE_ID,
+            preset_name: "5153 Modern High-Gain".to_string(),
+            revision: 1,
+            drivers,
+            selected_driver: "auto".to_string(),
+            input_devices,
+            output_devices,
+            selected_input_device: None,
+            selected_output_device: None,
+            buffer_frames: 64,
+            input_channel: 0,
+            output_pair: 0,
+            bundled_models,
+            bundled_irs,
+            active_model_path: default_model,
+            active_ir_path: default_ir,
+            status: LiveRigStatus::default(),
+            peak_smoothed: 0.0,
+            cpu_smoothed: 0.0,
+            cpu_peak_hold: 0.0,
+            last_error: None,
+            toast: None,
+            busy_audio: false,
+            params_dirty: false,
+            pedals_dirty: false,
+            metronome,
+            metronome_dirty: false,
+            tap_times: Vec::new(),
+            live_tuner_enabled: true,
+            tuner_modal_open: false,
+            tuner_mode_hz: false,
+            tuner_a4_hz: 440.0,
+            tuner_mute: false,
+            tuner_pre_mute_output_open: false,
+            tuner_smoothed_cents: 0.0,
+            tuner_held_pitch: None,
+        };
+        session.sync_pedals_to_engine();
+        session.pedals_dirty = false;
+        session
+    }
+
+    pub const fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn refresh_devices(&mut self) {
+        self.drivers = list_live_rig_drivers();
+        let (ins, outs) = list_audio_devices();
+        self.input_devices = ins;
+        self.output_devices = outs;
+    }
+
+    pub fn active_model_label(&self) -> String {
+        self.active_model_path
+            .as_ref()
+            .and_then(|p| {
+                self.bundled_models
+                    .iter()
+                    .find(|a| &a.path == p)
+                    .map(|a| a.label.clone())
+                    .or_else(|| p.file_stem().and_then(|s| s.to_str()).map(String::from))
+            })
+            .unwrap_or_else(|| "Direct (No Amp)".to_string())
+    }
+
+    pub fn active_ir_label(&self) -> String {
+        self.active_ir_path
+            .as_ref()
+            .and_then(|p| {
+                self.bundled_irs
+                    .iter()
+                    .find(|a| &a.path == p)
+                    .map(|a| a.label.clone())
+                    .or_else(|| p.file_stem().and_then(|s| s.to_str()).map(String::from))
+            })
+            .unwrap_or_else(|| "Safety LP".to_string())
+    }
+
+    /// Recomputes each pedal's Pre/Post position from its index relative to `NamAmp`, then syncs.
+    pub fn sync_pedals_to_engine(&mut self) {
+        let amp_idx = self
+            .chain
+            .iter()
+            .position(|b| matches!(b, ChainBlock::NamAmp))
+            .unwrap_or(self.chain.len());
+
+        let mut specs = Vec::new();
+        for (idx, block) in self.chain.iter_mut().enumerate() {
+            if let ChainBlock::Pedal(slot) = block {
+                slot.position = if idx < amp_idx {
+                    PedalPosition::Pre
+                } else {
+                    PedalPosition::Post
+                };
+                if slot.enabled {
+                    specs.push(slot.to_engine_spec());
+                }
+            }
+        }
+        self.controller.set_pedals(specs);
+    }
+
+    pub fn start_audio(&mut self) {
+        self.busy_audio = true;
+        self.last_error = None;
+        let driver = if self.selected_driver == "auto" {
+            None
+        } else {
+            Some(self.selected_driver.clone())
+        };
+        self.controller.start(LiveRigStartConfig {
+            input_device: self.selected_input_device.clone(),
+            output_device: self.selected_output_device.clone(),
+            buffer_frames: self.buffer_frames,
+            input_channel: self.input_channel,
+            output_pair: self.output_pair,
+            driver,
+        });
+    }
+
+    pub fn stop_audio(&mut self) {
+        self.busy_audio = true;
+        self.controller.stop();
+    }
+
+    pub fn poll(&mut self) {
+        for ev in self.controller.drain_events() {
+            match ev {
+                WorkerEvent::Started(Ok(st)) => {
+                    self.busy_audio = false;
+                    if !st.driver_id.is_empty() {
+                        self.selected_driver.clone_from(&st.driver_id);
+                    }
+                    self.status = *st;
+                    self.last_error = None;
+                    self.set_toast("Live rig audio started");
+                }
+                WorkerEvent::Started(Err(err)) => {
+                    self.busy_audio = false;
+                    self.last_error = Some(err);
+                }
+                WorkerEvent::Stopped => {
+                    self.busy_audio = false;
+                    self.status = LiveRigStatus::default();
+                    self.set_toast("Live rig stopped");
+                }
+                WorkerEvent::ModelLoaded { path, result } => match result {
+                    Ok(()) => {
+                        self.active_model_path = path;
+                        self.last_error = None;
+                        self.bump_revision();
+                    }
+                    Err(err) => self.last_error = Some(err),
+                },
+                WorkerEvent::IrLoaded { path, result } => match result {
+                    Ok(()) => {
+                        self.active_ir_path = path;
+                        self.last_error = None;
+                        self.bump_revision();
+                    }
+                    Err(err) => self.last_error = Some(err),
+                },
+                WorkerEvent::PedalsUpdated(Err(err)) => self.last_error = Some(err),
+                WorkerEvent::PedalsUpdated(Ok(())) => {}
+            }
+        }
+
+        self.status = self.controller.status();
+        let peak = self.status.input_peak;
+        if peak >= self.peak_smoothed {
+            self.peak_smoothed = peak;
+        } else {
+            self.peak_smoothed = (self.peak_smoothed * 0.88).max(peak);
+        }
+
+        let cpu = self.status.dsp_cpu_percent;
+        self.cpu_smoothed = self.cpu_smoothed * 0.80 + cpu * 0.20;
+        let cpu_peak = self.status.dsp_cpu_peak_percent;
+        if cpu_peak >= self.cpu_peak_hold {
+            self.cpu_peak_hold = cpu_peak;
+        } else {
+            self.cpu_peak_hold = (self.cpu_peak_hold * 0.96).max(cpu_peak);
+        }
+
+        if self.params_dirty {
+            self.controller.set_params(self.params);
+            self.params_dirty = false;
+        }
+        if self.pedals_dirty {
+            self.sync_pedals_to_engine();
+            self.pedals_dirty = false;
+        }
+        if self.metronome_dirty {
+            self.controller.set_metronome(self.metronome);
+            self.metronome_dirty = false;
+        }
+
+        let now = Instant::now();
+        if let Some(p) = self.status.pitch {
+            self.tuner_held_pitch = Some((p, now));
+            let (_, cents, _) = pitch_relative_to_a4(p.frequency, self.tuner_a4_hz);
+            self.tuner_smoothed_cents =
+                self.tuner_smoothed_cents * 0.72 + (cents as f32).clamp(-50.0, 50.0) * 0.28;
+        } else if let Some((_, held_at)) = self.tuner_held_pitch
+            && now.duration_since(held_at) > Duration::from_millis(900)
+        {
+            self.tuner_held_pitch = None;
+            self.tuner_smoothed_cents *= 0.85;
+        }
+    }
+
+    pub fn toggle_bypass(&mut self, id: u64) {
+        match id {
+            GATE_NODE_ID => {
+                let off = self.params.input_gate_db <= INPUT_GATE_OFF_DB;
+                self.params.input_gate_db = if off { -56.0 } else { INPUT_GATE_MIN_DB };
+                self.params_dirty = true;
+            }
+            AMP_NODE_ID => {
+                self.params.nam_enabled = !self.params.nam_enabled;
+                self.params_dirty = true;
+            }
+            CAB_NODE_ID => {
+                self.params.cab_enabled = !self.params.cab_enabled;
+                self.params_dirty = true;
+            }
+            pedal_id => {
+                if let Some(ChainBlock::Pedal(p)) =
+                    self.chain.iter_mut().find(|b| b.id() == pedal_id)
+                {
+                    p.enabled = !p.enabled;
+                    self.pedals_dirty = true;
+                }
+            }
+        }
+        self.bump_revision();
+    }
+
+    pub fn move_relative(&mut self, dragged_id: u64, target_id: u64, after: bool) {
+        if dragged_id == target_id || dragged_id == GATE_NODE_ID {
+            return;
+        }
+        let Some(from) = self.chain.iter().position(|b| b.id() == dragged_id) else {
+            return;
+        };
+        let block = self.chain.remove(from);
+        let Some(target_pos) = self.chain.iter().position(|b| b.id() == target_id) else {
+            self.chain.insert(from.min(self.chain.len()), block);
+            return;
+        };
+        let mut insert_at = if after { target_pos + 1 } else { target_pos };
+        if insert_at == 0 {
+            insert_at = 1;
+        }
+        self.chain.insert(insert_at.min(self.chain.len()), block);
+        self.pedals_dirty = true;
+        self.bump_revision();
+    }
+
+    pub fn step_order(&mut self, id: u64, delta: isize) {
+        if id == GATE_NODE_ID {
+            return;
+        }
+        let Some(idx) = self.chain.iter().position(|b| b.id() == id) else {
+            return;
+        };
+        let target = idx.saturating_add_signed(delta);
+        if target >= 1 && target < self.chain.len() && target != idx {
+            self.chain.swap(idx, target);
+            self.pedals_dirty = true;
+            self.bump_revision();
+        }
+    }
+
+    pub fn add_pedal_at(&mut self, kind: &str, insert_index: usize) -> u64 {
+        let id = self.next_pedal_id;
+        self.next_pedal_id += 1;
+        let idx = insert_index.clamp(1, self.chain.len());
+        let amp_idx = self
+            .chain
+            .iter()
+            .position(|b| matches!(b, ChainBlock::NamAmp))
+            .unwrap_or(self.chain.len());
+        let pos = if idx <= amp_idx {
+            PedalPosition::Pre
+        } else {
+            PedalPosition::Post
+        };
+        self.chain
+            .insert(idx, ChainBlock::Pedal(PedalSlot::new(id, kind, Some(pos))));
+        self.selected_id = id;
+        self.pedals_dirty = true;
+        self.bump_revision();
+        id
+    }
+
+    pub fn remove_pedal(&mut self, id: u64) {
+        if let Some(pos) = self
+            .chain
+            .iter()
+            .position(|b| matches!(b, ChainBlock::Pedal(p) if p.id == id))
+        {
+            self.chain.remove(pos);
+            if self.selected_id == id {
+                self.selected_id = AMP_NODE_ID;
+            }
+            self.pedals_dirty = true;
+            self.bump_revision();
+        }
+    }
+
+    pub fn toggle_pedal_sync(&mut self, id: u64) {
+        if let Some(ChainBlock::Pedal(slot)) = self.chain.iter_mut().find(|b| b.id() == id)
+            && let Some((_, default_dur)) = pedal_sync_meta(&slot.kind)
+        {
+            let synced = slot.params.get("sync").copied().unwrap_or(0.0) >= 0.5;
+            slot.params
+                .insert("sync".to_string(), if synced { 0.0 } else { 1.0 });
+            slot.params
+                .entry("syncDiv".to_string())
+                .or_insert_with(|| default_dur.as_index() as f64);
+            self.pedals_dirty = true;
+            self.bump_revision();
+        }
+    }
+
+    pub fn step_pedal_sync_duration(&mut self, id: u64, delta: isize) {
+        if let Some(ChainBlock::Pedal(slot)) = self.chain.iter_mut().find(|b| b.id() == id)
+            && let Some((_, default_dur)) = pedal_sync_meta(&slot.kind)
+        {
+            let idx = slot
+                .params
+                .get("syncDiv")
+                .copied()
+                .map_or_else(|| default_dur.as_index(), |v| v.round() as usize);
+            let cur = NoteDuration::from_index(idx);
+            let all = NoteDuration::ALL;
+            let pos = all.iter().position(|&d| d == cur).unwrap_or(0);
+            let next_idx = pos
+                .cast_signed()
+                .saturating_add(delta)
+                .rem_euclid(all.len().cast_signed()) as usize;
+            slot.params
+                .insert("syncDiv".to_string(), all[next_idx].as_index() as f64);
+            self.pedals_dirty = true;
+            self.bump_revision();
+        }
+    }
+
+    pub fn load_starter_rig(
+        &mut self,
+        name: &str,
+        model_stem: &str,
+        ir_stem: &str,
+        pre: &[&str],
+        post: &[&str],
+    ) {
+        self.preset_name = name.to_string();
+        if let Some(m) = find_asset_by_stem(&self.bundled_models, model_stem) {
+            self.controller.load_model(Some(m));
+        }
+        if let Some(ir) = find_asset_by_stem(&self.bundled_irs, ir_stem) {
+            self.controller.load_ir(Some(ir));
+        }
+        self.chain.clear();
+        self.chain.push(ChainBlock::Gate);
+        for &k in pre {
+            let id = self.next_pedal_id;
+            self.next_pedal_id += 1;
+            self.chain.push(ChainBlock::Pedal(PedalSlot::new(
+                id,
+                k,
+                Some(PedalPosition::Pre),
+            )));
+        }
+        self.chain.push(ChainBlock::NamAmp);
+        self.chain.push(ChainBlock::CabIr);
+        for &k in post {
+            let id = self.next_pedal_id;
+            self.next_pedal_id += 1;
+            self.chain.push(ChainBlock::Pedal(PedalSlot::new(
+                id,
+                k,
+                Some(PedalPosition::Post),
+            )));
+        }
+        self.selected_id = AMP_NODE_ID;
+        self.pedals_dirty = true;
+        self.bump_revision();
+    }
+
+    pub fn build_preset(&self, name: String) -> RigPresetFile {
+        let pedals: Vec<PedalSlot> = self
+            .chain
+            .iter()
+            .filter_map(|b| match b {
+                ChainBlock::Pedal(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        RigPresetFile {
+            name,
+            params: self.params,
+            pedals,
+            model_path: self.active_model_path.clone(),
+            ir_path: self.active_ir_path.clone(),
+            metronome: MetronomeConfig {
+                playing: false,
+                ..self.metronome
+            },
+        }
+    }
+
+    pub fn apply_preset(&mut self, preset: RigPresetFile) {
+        self.preset_name.clone_from(&preset.name);
+        self.params = preset.params;
+        self.chain.clear();
+        self.chain.push(ChainBlock::Gate);
+        for p in preset
+            .pedals
+            .iter()
+            .filter(|p| p.position == PedalPosition::Pre)
+        {
+            self.chain.push(ChainBlock::Pedal(p.clone()));
+        }
+        self.chain.push(ChainBlock::NamAmp);
+        self.chain.push(ChainBlock::CabIr);
+        for p in preset
+            .pedals
+            .iter()
+            .filter(|p| p.position == PedalPosition::Post)
+        {
+            self.chain.push(ChainBlock::Pedal(p.clone()));
+        }
+        self.next_pedal_id = self
+            .chain
+            .iter()
+            .map(ChainBlock::id)
+            .max()
+            .unwrap_or(FIRST_PEDAL_ID)
+            .saturating_add(1);
+        self.selected_id = AMP_NODE_ID;
+        self.metronome = MetronomeConfig {
+            playing: false,
+            ..preset.metronome.sanitized()
+        };
+        self.params_dirty = true;
+        self.pedals_dirty = true;
+        self.metronome_dirty = true;
+        self.controller.load_model(preset.model_path);
+        self.controller.load_ir(preset.ir_path);
+        self.set_toast(format!("Loaded preset '{}'", preset.name));
+        self.bump_revision();
+    }
+
+    pub fn handle_tap_tempo(&mut self) {
+        let now = Instant::now();
+        if let Some(&last) = self.tap_times.last()
+            && now.duration_since(last).as_secs_f64() > 2.0
+        {
+            self.tap_times.clear();
+        }
+        self.tap_times.push(now);
+        if self.tap_times.len() > 6 {
+            self.tap_times.remove(0);
+        }
+        if self.tap_times.len() >= 2 {
+            let intervals: Vec<f64> = self
+                .tap_times
+                .windows(2)
+                .map(|w| w[1].duration_since(w[0]).as_secs_f64())
+                .filter(|&d| d > 0.15 && d < 2.2)
+                .collect();
+            if !intervals.is_empty() {
+                let avg = intervals.iter().sum::<f64>() / intervals.len() as f64;
+                let bpm = (60.0 / avg).clamp(MIN_BPM, MAX_BPM).round();
+                if (bpm - self.metronome.bpm).abs() >= 0.5 {
+                    self.metronome.bpm = bpm;
+                    self.metronome_dirty = true;
+                    self.bump_revision();
+                }
+            }
+        }
+    }
+
+    pub fn count_synced_pedals(&self) -> usize {
+        self.chain
+            .iter()
+            .filter(|b| match b {
+                ChainBlock::Pedal(slot) => {
+                    slot.enabled
+                        && pedal_sync_meta(&slot.kind).is_some()
+                        && slot.params.get("sync").copied().unwrap_or(0.0) >= 0.5
+                }
+                _ => false,
+            })
+            .count()
+    }
+
+    pub fn sync_tuner_active(&self) {
+        self.controller
+            .set_tuner_active(self.live_tuner_enabled || self.tuner_modal_open);
+    }
+
+    pub fn set_tuner_mute(&mut self, mute: bool) {
+        if mute == self.tuner_mute {
+            return;
+        }
+        self.tuner_mute = mute;
+        if mute {
+            self.tuner_pre_mute_output_open = self.status.output_open;
+            if self.status.running {
+                self.controller.set_output_open(false);
+            }
+        } else if self.status.running && self.tuner_pre_mute_output_open {
+            self.controller.set_output_open(true);
+        }
+    }
+
+    pub fn active_tuner_readout(&self) -> Option<TunerReadout> {
+        let (ev, _) = self.tuner_held_pitch?;
+        let (midi, cents, target_hz) = pitch_relative_to_a4(ev.frequency, self.tuner_a4_hz);
+        let smooth = self.tuner_smoothed_cents.clamp(-50.0, 50.0);
+        let in_tune = cents.abs() <= 2.0 && smooth.abs() <= 2.0;
+        Some(TunerReadout {
+            note_name: midi_note_name(midi),
+            frequency: ev.frequency,
+            target_hz,
+            smoothed_cents: smooth,
+            in_tune,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_chain_has_expected_order_and_reorders_cleanly() {
+        let mut s = RigSession::new();
+        assert_eq!(s.chain.len(), 6);
+        assert!(matches!(s.chain[0], ChainBlock::Gate));
+        assert!(matches!(s.chain[2], ChainBlock::NamAmp));
+
+        let ts_id = s.chain[1].id();
+        s.move_relative(ts_id, CAB_NODE_ID, true);
+        let new_idx = s.chain.iter().position(|b| b.id() == ts_id);
+        assert!(new_idx.is_some_and(|i| i > 2));
+        s.sync_pedals_to_engine();
+        if let Some(ChainBlock::Pedal(p)) = s.chain.iter().find(|b| b.id() == ts_id) {
+            assert_eq!(p.position, PedalPosition::Post);
+        }
+    }
+
+    #[test]
+    fn pedal_sync_toggle_and_count() {
+        let mut s = RigSession::new();
+        assert_eq!(s.count_synced_pedals(), 0);
+        let delay_id = s
+            .chain
+            .iter()
+            .find_map(|b| match b {
+                ChainBlock::Pedal(p) if p.kind == "delay" => Some(p.id),
+                _ => None,
+            })
+            .unwrap_or(0);
+        assert_ne!(delay_id, 0);
+        s.toggle_pedal_sync(delay_id);
+        assert_eq!(s.count_synced_pedals(), 1);
+        s.step_pedal_sync_duration(delay_id, 1);
+        s.toggle_pedal_sync(delay_id);
+        assert_eq!(s.count_synced_pedals(), 0);
+    }
+
+    #[test]
+    fn preset_round_trip_preserves_chain_and_metronome() {
+        let mut s = RigSession::new();
+        s.metronome.bpm = 138.0;
+        s.metronome.playing = true;
+        let preset = s.build_preset("Test Rig".to_string());
+        assert!(!preset.metronome.playing);
+        assert!((preset.metronome.bpm - 138.0).abs() < 1e-6);
+
+        s.metronome.bpm = 90.0;
+        s.apply_preset(preset);
+        assert_eq!(s.preset_name, "Test Rig");
+        assert!((s.metronome.bpm - 138.0).abs() < 1e-6);
+    }
+}

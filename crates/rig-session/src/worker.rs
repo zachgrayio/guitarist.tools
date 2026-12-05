@@ -41,6 +41,12 @@ pub struct RigController {
     event_rx: Receiver<WorkerEvent>,
 }
 
+impl Default for RigController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RigController {
     pub fn new() -> Self {
         let engine = Arc::new(LiveRigEngine::new());

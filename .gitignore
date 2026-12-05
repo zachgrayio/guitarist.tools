@@ -14,6 +14,9 @@ playwright-report
 test-results
 src-tauri/target
 crates/*/target
+crates/rig-core/Cargo.lock
+crates/rig-session/Cargo.lock
+src-tauri/gen/schemas/windows-schema.json
 src-tauri/appimage-libs/
 src-tauri/sidecars/*
 !src-tauri/sidecars/.gitkeep
