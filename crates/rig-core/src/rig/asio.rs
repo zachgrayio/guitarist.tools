@@ -555,6 +555,10 @@ struct AsioCallbackState {
 
 static ACTIVE_STATE: AtomicPtr<AsioCallbackState> = AtomicPtr::new(ptr::null_mut());
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Real-time ASIO audio callback draining lock-free commands, processing DSP, and writing output channels"
+)]
 unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_process: i32) {
     let ptr = ACTIVE_STATE.load(Ordering::Acquire);
     if ptr.is_null() {
@@ -592,6 +596,7 @@ unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_proces
                     retire(&state.garbage_tx, Garbage::Pedals(displaced));
                 }
             }
+            RigCommand::Metronome(m) => state.chain.set_metronome(m),
         }
     }
 
@@ -616,6 +621,7 @@ unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_proces
             state.left[..n].fill(0.0);
         }
 
+        state.meters.push_pitch_samples(&state.left[..n]);
         state
             .chain
             .process_stereo(&mut state.left[..n], &mut state.right[..n]);
@@ -623,6 +629,9 @@ unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_proces
             .meters
             .input_gate_clamping
             .store(state.chain.is_input_gate_clamping(), Ordering::Relaxed);
+        state
+            .meters
+            .publish_metronome(state.chain.metronome_status());
         if let Some(old) = state.chain.take_retired_pedals() {
             retire(&state.garbage_tx, Garbage::Pedals(old));
         }

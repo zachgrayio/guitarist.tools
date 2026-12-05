@@ -8,6 +8,7 @@ use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use rig_core::ir::{DecodedIr, decode_ir_file, resample_ir};
+use rig_core::metronome::MetronomeConfig;
 use rig_core::rig::chain::RigParams;
 use rig_core::rig::engine::{LiveRigEngine, LiveRigStartConfig, LiveRigStatus};
 use rig_core::rig::pedals::PedalSpec;
@@ -21,7 +22,7 @@ pub enum WorkerTask {
 }
 
 pub enum WorkerEvent {
-    Started(Result<LiveRigStatus, String>),
+    Started(Result<Box<LiveRigStatus>, String>),
     Stopped,
     ModelLoaded {
         path: Option<PathBuf>,
@@ -92,6 +93,14 @@ impl RigController {
         self.engine.set_output_open(open);
     }
 
+    pub fn set_metronome(&self, config: MetronomeConfig) {
+        let _ = self.engine.set_metronome(config);
+    }
+
+    pub fn set_tuner_active(&self, active: bool) {
+        self.engine.set_tuner_active(active);
+    }
+
     pub fn status(&self) -> LiveRigStatus {
         self.engine.status()
     }
@@ -128,7 +137,7 @@ fn worker_loop(
                         let _ = engine.set_ir(Some(resampled), f64::from(target_sr));
                     }
                 }
-                let _ = event_tx.send(WorkerEvent::Started(res));
+                let _ = event_tx.send(WorkerEvent::Started(res.map(Box::new)));
             }
             WorkerTask::Stop => {
                 engine.stop();

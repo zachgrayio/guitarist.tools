@@ -3,8 +3,8 @@
 //! Streams live on a dedicated owner thread (`cpal` streams are not `Send` on every platform);
 //! the audio callbacks talk to the rest of the app only through atomics and lock-free channels.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 
 #[cfg(not(target_os = "windows"))]
@@ -29,6 +29,8 @@ use super::wasapi::{WasapiStreams, open_wasapi_rig_streams};
 use crate::devices::{is_guitar_interface_or_modeler, resolve_stream_spec, select_device};
 #[cfg(not(target_os = "windows"))]
 use crate::hal::{device_nominal_sample_rate, native_driver_name, query_hal_latency};
+use crate::metronome::{MetronomeConfig, MetronomeStatus};
+use crate::pitch::{NativePitchEvent, detect_guitar_pitch};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,6 +133,10 @@ pub struct LiveRigStatus {
     pub underruns: u64,
     /// Pedal types the native rig doesn't implement; they're skipped.
     pub unsupported_pedals: Vec<String>,
+    /// Live metronome beat/bar telemetry for UI LEDs.
+    pub metronome: MetronomeStatus,
+    /// Latest detected raw-DI guitar pitch when tuner tracking is active.
+    pub pitch: Option<NativePitchEvent>,
 }
 
 pub(super) enum RigCommand {
@@ -139,6 +145,7 @@ pub(super) enum RigCommand {
     Ir(Option<Box<Convolver>>),
     Pedals(Box<PedalChain>),
     OutputOpen(bool),
+    Metronome(MetronomeConfig),
 }
 
 /// Replaced models/IRs, sent off the audio thread to be freed.
@@ -161,7 +168,6 @@ enum OwnerCommand {
     },
 }
 
-#[derive(Default)]
 pub(super) struct Meters {
     pub(super) input_peak_bits: AtomicU32,
     pub(super) input_channel: AtomicU32,
@@ -176,6 +182,116 @@ pub(super) struct Meters {
     pub(super) model_loaded: AtomicBool,
     pub(super) output_open: AtomicBool,
     pub(super) input_gate_clamping: AtomicBool,
+    pub(super) metronome_playing: AtomicBool,
+    pub(super) metronome_beat_in_bar: AtomicU8,
+    pub(super) metronome_beats_per_bar: AtomicU8,
+    pub(super) metronome_bar_index: AtomicU32,
+    pub(super) metronome_beat_phase_bits: AtomicU32,
+    pub(super) metronome_bpm_bits: AtomicU64,
+    pub(super) tuner_active: AtomicBool,
+    pub(super) tuner_sample_rate: AtomicU32,
+    pub(super) pitch_ring: Arc<SampleRing>,
+    pub(super) pitch_valid: AtomicBool,
+    pub(super) pitch_midi: AtomicI32,
+    pub(super) pitch_freq_bits: AtomicU64,
+    pub(super) pitch_cents_bits: AtomicU64,
+    pub(super) pitch_clarity_bits: AtomicU64,
+}
+
+impl Default for Meters {
+    fn default() -> Self {
+        Self {
+            input_peak_bits: AtomicU32::new(0),
+            input_channel: AtomicU32::new(0),
+            output_pair: AtomicU32::new(0),
+            buffer_frames: AtomicU32::new(0),
+            observed_in_frames: AtomicU32::new(0),
+            cushion_frames: AtomicU32::new(0),
+            underruns: AtomicU64::new(0),
+            model_loaded: AtomicBool::new(false),
+            output_open: AtomicBool::new(false),
+            input_gate_clamping: AtomicBool::new(false),
+            metronome_playing: AtomicBool::new(false),
+            metronome_beat_in_bar: AtomicU8::new(0),
+            metronome_beats_per_bar: AtomicU8::new(4),
+            metronome_bar_index: AtomicU32::new(0),
+            metronome_beat_phase_bits: AtomicU32::new(0),
+            metronome_bpm_bits: AtomicU64::new(0),
+            tuner_active: AtomicBool::new(false),
+            tuner_sample_rate: AtomicU32::new(0),
+            pitch_ring: SampleRing::new(16_384),
+            pitch_valid: AtomicBool::new(false),
+            pitch_midi: AtomicI32::new(0),
+            pitch_freq_bits: AtomicU64::new(0),
+            pitch_cents_bits: AtomicU64::new(0),
+            pitch_clarity_bits: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Meters {
+    pub(super) fn push_pitch_samples(&self, samples: &[f32]) {
+        if self.tuner_active.load(Ordering::Relaxed) {
+            for &s in samples {
+                let _ = self.pitch_ring.push(s);
+            }
+        }
+    }
+
+    pub(super) fn publish_pitch(&self, event: Option<NativePitchEvent>) {
+        match event {
+            Some(ev) => {
+                self.pitch_midi.store(ev.midi_note, Ordering::Relaxed);
+                self.pitch_freq_bits
+                    .store(ev.frequency.to_bits(), Ordering::Relaxed);
+                self.pitch_cents_bits
+                    .store(ev.cents.to_bits(), Ordering::Relaxed);
+                self.pitch_clarity_bits
+                    .store(ev.clarity.to_bits(), Ordering::Relaxed);
+                self.pitch_valid.store(true, Ordering::Release);
+            }
+            None => {
+                self.pitch_valid.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    pub(super) fn read_pitch(&self) -> Option<NativePitchEvent> {
+        if !self.pitch_valid.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(NativePitchEvent {
+            midi_note: self.pitch_midi.load(Ordering::Relaxed),
+            frequency: f64::from_bits(self.pitch_freq_bits.load(Ordering::Relaxed)),
+            cents: f64::from_bits(self.pitch_cents_bits.load(Ordering::Relaxed)),
+            clarity: f64::from_bits(self.pitch_clarity_bits.load(Ordering::Relaxed)),
+        })
+    }
+    pub(super) fn publish_metronome(&self, status: MetronomeStatus) {
+        self.metronome_playing
+            .store(status.playing, Ordering::Relaxed);
+        self.metronome_beat_in_bar
+            .store(status.beat_in_bar, Ordering::Relaxed);
+        self.metronome_beats_per_bar
+            .store(status.beats_per_bar, Ordering::Relaxed);
+        self.metronome_bar_index
+            .store(status.bar_index, Ordering::Relaxed);
+        self.metronome_beat_phase_bits
+            .store(status.beat_phase.to_bits(), Ordering::Relaxed);
+        self.metronome_bpm_bits
+            .store(status.bpm.to_bits(), Ordering::Relaxed);
+    }
+
+    pub(super) fn read_metronome(&self) -> MetronomeStatus {
+        MetronomeStatus {
+            playing: self.metronome_playing.load(Ordering::Relaxed),
+            bpm: f64::from_bits(self.metronome_bpm_bits.load(Ordering::Relaxed)),
+            beat_in_bar: self.metronome_beat_in_bar.load(Ordering::Relaxed),
+            beats_per_bar: self.metronome_beats_per_bar.load(Ordering::Relaxed),
+            bar_index: self.metronome_bar_index.load(Ordering::Relaxed),
+            beat_phase: f32::from_bits(self.metronome_beat_phase_bits.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -198,6 +314,7 @@ struct RigState {
     model_json: Option<Arc<String>>,
     ir: Option<(Arc<Vec<f32>>, f64)>,
     pedals: Vec<PedalSpec>,
+    metronome: MetronomeConfig,
 }
 
 pub struct LiveRigEngine {
@@ -219,8 +336,10 @@ impl LiveRigEngine {
             state: Mutex::new(RigState::default()),
         };
         let meters = Arc::clone(&engine.meters);
+        let pitch_meters = Arc::downgrade(&engine.meters);
         let (garbage_tx, garbage_rx) = bounded::<Garbage>(64);
         thread::spawn(move || while garbage_rx.recv().is_ok() {});
+        thread::spawn(move || pitch_worker_loop(&pitch_meters));
         thread::spawn(move || owner_loop(owner_rx, meters, garbage_tx));
         engine
     }
@@ -239,6 +358,9 @@ impl LiveRigEngine {
             Err(_) => return Err("Live rig audio thread did not reply.".into()),
         };
         *self.rig_tx.lock().map_err(|_| "lock poisoned")? = Some(rig_tx);
+        self.meters
+            .tuner_sample_rate
+            .store(status.sample_rate, Ordering::Relaxed);
         *self.status.lock().map_err(|_| "lock poisoned")? = status;
         self.replay_state()?;
         Ok(self.status())
@@ -261,6 +383,8 @@ impl LiveRigEngine {
         }
         self.meters.output_open.store(false, Ordering::Relaxed);
         self.meters.model_loaded.store(false, Ordering::Relaxed);
+        self.meters.tuner_sample_rate.store(0, Ordering::Relaxed);
+        self.meters.publish_pitch(None);
     }
 
     pub fn set_params(&self, params: RigParams) -> Result<(), String> {
@@ -317,6 +441,21 @@ impl LiveRigEngine {
         self.meters.output_open.store(open, Ordering::Relaxed);
     }
 
+    pub fn set_metronome(&self, config: MetronomeConfig) -> Result<(), String> {
+        let sanitized = config.sanitized();
+        self.state.lock().map_err(|_| "lock poisoned")?.metronome = sanitized;
+        self.send(RigCommand::Metronome(sanitized));
+        Ok(())
+    }
+
+    /// Enables or disables background raw-DI pitch detection for the tuner.
+    pub fn set_tuner_active(&self, active: bool) {
+        self.meters.tuner_active.store(active, Ordering::Relaxed);
+        if !active {
+            self.meters.publish_pitch(None);
+        }
+    }
+
     pub fn status(&self) -> LiveRigStatus {
         let mut s = self.status.lock().map_or_default(|g| g.clone());
         if s.running {
@@ -335,23 +474,27 @@ impl LiveRigEngine {
             s.output_open = self.meters.output_open.load(Ordering::Relaxed);
             s.input_gate_clamping = self.meters.input_gate_clamping.load(Ordering::Relaxed);
             s.model_loaded = self.meters.model_loaded.load(Ordering::Relaxed);
+            s.metronome = self.meters.read_metronome();
+            s.pitch = self.meters.read_pitch();
         }
         s
     }
 
     fn replay_state(&self) -> Result<(), String> {
-        let (params, model, ir, pedals) = {
+        let (params, model, ir, pedals, metronome) = {
             let st = self.state.lock().map_err(|_| "lock poisoned")?;
             (
                 st.params,
                 st.model_json.clone(),
                 st.ir.clone(),
                 st.pedals.clone(),
+                st.metronome,
             )
         };
         if let Some(p) = params {
             self.send(RigCommand::Params(p));
         }
+        self.send(RigCommand::Metronome(metronome));
         self.install_pedals(&pedals);
         let sr = self.status().sample_rate;
         self.install_model(model.as_deref().map(String::as_str), sr)?;
@@ -424,6 +567,52 @@ impl LiveRigEngine {
 impl Default for LiveRigEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn pitch_worker_loop(weak_meters: &Weak<Meters>) {
+    let mut ring_buf: Vec<f32> = Vec::new();
+    let mut write_pos = 0usize;
+    let mut ordered: Vec<f32> = Vec::new();
+
+    while let Some(meters) = weak_meters.upgrade() {
+        let active = meters.tuner_active.load(Ordering::Relaxed);
+        let sr = meters.tuner_sample_rate.load(Ordering::Relaxed);
+        if !active || sr < 8_000 {
+            // Drain any stale samples while inactive.
+            meters.pitch_ring.skip(meters.pitch_ring.len());
+            meters.publish_pitch(None);
+            drop(meters);
+            thread::sleep(std::time::Duration::from_millis(35));
+            continue;
+        }
+
+        let target_win = ((f64::from(sr) * 0.080).round() as usize).clamp(3072, 8192);
+        if ring_buf.len() != target_win {
+            ring_buf.clear();
+            ring_buf.resize(target_win, 0.0);
+            ordered.clear();
+            ordered.resize(target_win, 0.0);
+            write_pos = 0;
+        }
+
+        let mut drained = 0usize;
+        while let Some(s) = meters.pitch_ring.pop() {
+            ring_buf[write_pos] = s;
+            write_pos = (write_pos + 1) % target_win;
+            drained += 1;
+        }
+
+        if drained > 0 {
+            let tail = target_win - write_pos;
+            ordered[..tail].copy_from_slice(&ring_buf[write_pos..]);
+            ordered[tail..].copy_from_slice(&ring_buf[..write_pos]);
+            let detected = detect_guitar_pitch(&ordered, f64::from(sr), 0.0025);
+            meters.publish_pitch(detected);
+        }
+
+        drop(meters);
+        thread::sleep(std::time::Duration::from_millis(12));
     }
 }
 
@@ -708,6 +897,7 @@ impl OutputState {
             match cmd {
                 RigCommand::Params(p) => self.chain.set_params(p),
                 RigCommand::OutputOpen(open) => self.chain.set_output_open(open),
+                RigCommand::Metronome(m) => self.chain.set_metronome(m),
                 RigCommand::Model(m) => {
                     self.meters
                         .model_loaded
@@ -771,11 +961,13 @@ impl OutputState {
             }
             self.started = false;
         }
+        self.meters.push_pitch_samples(&self.left[..n]);
         self.chain
             .process_stereo(&mut self.left[..n], &mut self.right[..n]);
         self.meters
             .input_gate_clamping
             .store(self.chain.is_input_gate_clamping(), Ordering::Relaxed);
+        self.meters.publish_metronome(self.chain.metronome_status());
         if let Some(old) = self.chain.take_retired_pedals() {
             retire(&self.garbage_tx, Garbage::Pedals(old));
         }

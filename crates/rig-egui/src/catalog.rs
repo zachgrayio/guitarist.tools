@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::Color32;
+use rig_core::metronome::{MetronomeConfig, NoteDuration};
 use rig_core::rig::chain::RigParams;
 use rig_core::rig::pedals::PedalSpec;
 use serde::{Deserialize, Serialize};
@@ -384,8 +385,8 @@ const DELAY_KNOBS: &[KnobDef] = &[
     KnobDef {
         key: "time",
         label: "TIME",
-        min: 80.0,
-        max: 700.0,
+        min: 60.0,
+        max: 1500.0,
         default_value: 320.0,
         unit: "ms",
     },
@@ -584,6 +585,17 @@ pub fn find_pedal_def(kind: &str) -> &'static PedalDef {
         .unwrap_or(&PEDAL_CATALOG[0])
 }
 
+/// For pedals that support BPM tempo sync, returns `(knob_key_replaced_by_sync, default_duration)`.
+pub fn pedal_sync_meta(kind: &str) -> Option<(&'static str, NoteDuration)> {
+    match kind {
+        "delay" => Some(("time", NoteDuration::EighthDotted)),
+        "tremolo" => Some(("rate", NoteDuration::Eighth)),
+        "phaser" => Some(("speed", NoteDuration::Half)),
+        "chorus" => Some(("rate", NoteDuration::Bar)),
+        _ => None,
+    }
+}
+
 /// A pedal slot on the user's board (supports bypass without losing knob values).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PedalSlot {
@@ -627,6 +639,8 @@ pub struct RigPresetFile {
     pub pedals: Vec<PedalSlot>,
     pub model_path: Option<PathBuf>,
     pub ir_path: Option<PathBuf>,
+    #[serde(default)]
+    pub metronome: MetronomeConfig,
 }
 
 #[derive(Debug, Clone)]

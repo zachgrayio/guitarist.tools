@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use super::compressor::{Compressor, CompressorSettings};
 use super::convolver::{Convolver, IrPartitions, web_audio_normalization_scale};
 use super::filters::{Biquad, BiquadKind};
-use super::modulation::{Chorus, DelayLine, FeedbackDelay, Phaser, Tremolo};
+use super::modulation::{Chorus, DelayLine, FeedbackDelay, Phaser, TempoContext, Tremolo};
 use super::shaper::{WaveShaper, clipping_curve};
+use crate::metronome::NoteDuration;
 
 /// An enabled pedal as the UI sends it, in signal-chain order.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -49,6 +50,18 @@ impl PedalSpec {
 
     fn is_pre(&self) -> bool {
         self.position == "pre"
+    }
+
+    fn sync_duration(&self, default_div: NoteDuration) -> Option<NoteDuration> {
+        if self.raw("sync", 0.0) >= 0.5 {
+            let idx = self
+                .raw("syncDiv", default_div.as_index() as f64)
+                .round()
+                .max(0.0) as usize;
+            Some(NoteDuration::from_index(idx))
+        } else {
+            None
+        }
     }
 }
 
@@ -122,7 +135,7 @@ pub enum Pedal {
 
 impl Pedal {
     #[inline]
-    pub fn process(&mut self, x: f32) -> f32 {
+    pub fn process(&mut self, x: f32, tempo: TempoContext) -> f32 {
         match self {
             Self::Comp { comp, out_gain } => comp.process(x) * *out_gain,
             Self::Drive(d) => d.process(x),
@@ -133,10 +146,10 @@ impl Pedal {
                 k.shelf.process(dry * k.dry + wet) * k.out_gain
             }
             Self::Eq([b, m, t]) => t.process(m.process(b.process(x))),
-            Self::Chorus(c) => c.process(x),
-            Self::Delay(d) => d.process(x),
-            Self::Phaser(p) => p.process(x),
-            Self::Tremolo(t) => t.process(x),
+            Self::Chorus(c) => c.process(x, tempo),
+            Self::Delay(d) => d.process(x, tempo),
+            Self::Phaser(p) => p.process(x, tempo),
+            Self::Tremolo(t) => t.process(x, tempo),
             Self::Reverb(r) => r.process(x),
         }
     }
@@ -329,14 +342,16 @@ fn prepare(spec: &PedalSpec, sr: f64) -> Option<Stage> {
                 0.25 + s.knob("rate", 35.0) * 3.8,
                 0.001 + s.knob("depth", 55.0) * 0.0055,
                 s.knob("mix", 45.0),
+                s.sync_duration(NoteDuration::Bar),
             ))
         })),
         "delay" => mono(Box::new(move || {
             Pedal::Delay(FeedbackDelay::new(
                 sr,
-                (s.raw("time", 320.0) / 1000.0).clamp(0.06, 0.85),
+                (s.raw("time", 320.0) / 1000.0).clamp(0.06, 2.0),
                 s.knob("feedback", 35.0).min(0.82),
                 s.knob("mix", 28.0),
+                s.sync_duration(NoteDuration::EighthDotted),
             ))
         })),
         "blues-driver" => mono(Box::new(move || {
@@ -375,6 +390,7 @@ fn prepare(spec: &PedalSpec, sr: f64) -> Option<Stage> {
                 sr,
                 s.knob("speed", 35.0),
                 s.knob("depth", 70.0),
+                s.sync_duration(NoteDuration::Half),
             ))
         })),
         "tremolo" => mono(Box::new(move || {
@@ -382,6 +398,7 @@ fn prepare(spec: &PedalSpec, sr: f64) -> Option<Stage> {
                 sr,
                 s.knob("rate", 45.0),
                 s.knob("depth", 55.0),
+                s.sync_duration(NoteDuration::Eighth),
             ))
         })),
         "reverb" => {
@@ -458,25 +475,28 @@ impl PedalChain {
     }
 
     #[inline]
-    pub fn process_pre(&mut self, x: f32) -> f32 {
-        self.pre.iter_mut().fold(x, |y, p| p.process(y))
+    pub fn process_pre(&mut self, x: f32, tempo: TempoContext) -> f32 {
+        self.pre.iter_mut().fold(x, |y, p| p.process(y, tempo))
     }
 
     /// Post-amp pedals: mono in, stereo out.
     #[inline]
-    pub fn process_post(&mut self, x: f32) -> (f32, f32) {
-        let y = self.post_mono.iter_mut().fold(x, |y, p| p.process(y));
+    pub fn process_post(&mut self, x: f32, tempo: TempoContext) -> (f32, f32) {
+        let y = self
+            .post_mono
+            .iter_mut()
+            .fold(x, |y, p| p.process(y, tempo));
         match self.split.as_mut() {
             None => (y, y),
             Some((rl, rr)) => {
                 let l = self
                     .post_left
                     .iter_mut()
-                    .fold(rl.process(y), |s, p| p.process(s));
+                    .fold(rl.process(y), |s, p| p.process(s, tempo));
                 let r = self
                     .post_right
                     .iter_mut()
-                    .fold(rr.process(y), |s, p| p.process(s));
+                    .fold(rr.process(y), |s, p| p.process(s, tempo));
                 (l, r)
             }
         }
@@ -514,10 +534,12 @@ mod tests {
     }
 
     fn run_post(chain: &mut PedalChain, n: usize) -> (Vec<f32>, Vec<f32>) {
+        let tempo = TempoContext::default();
         (0..n)
             .map(|i| {
                 chain.process_post(
                     0.25 * (2.0 * std::f32::consts::PI * 196.0 * i as f32 / SR as f32).sin(),
+                    tempo,
                 )
             })
             .unzip()
@@ -662,8 +684,9 @@ mod tests {
         for kind in ALL {
             let reference = read(kind);
             let mut chain = PedalChain::build(&[spec(kind, "post")], SR);
+            let tempo = TempoContext::default();
             let (native, native_r): (Vec<f32>, Vec<f32>) =
-                input.iter().map(|&x| chain.process_post(x)).unzip();
+                input.iter().map(|&x| chain.process_post(x, tempo)).unzip();
             let window = 4_800..input.len() - 800;
             if kind == "reverb" {
                 // Different noise, same recipe: compare the level of the wet tail in both channels.
