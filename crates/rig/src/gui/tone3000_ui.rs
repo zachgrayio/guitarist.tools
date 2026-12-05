@@ -1,7 +1,7 @@
 //! `NeuralDSP` / Quad Cortex-styled egui browser for TONE3000:
 //! Search → Live Audition → Save Locally.
 
-use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 
 use eframe::egui::{
@@ -11,349 +11,44 @@ use eframe::egui::{
 
 use rig_session::DiscoveredAsset;
 
-use super::tone3000::{
-    DownloadPurpose, T3kConfig, T3kController, T3kEvent, T3kFeedRequest, T3kFormatFilter,
-    T3kGearFilter, T3kModel, T3kSearchParams, T3kSort, T3kTone, T3kUser, is_model_saved_locally,
-    load_saved_config, load_saved_tokens, save_config,
+use crate::tone3000::{
+    DownloadPurpose, T3kFormatFilter, T3kGearFilter, T3kSort, is_model_saved_locally, save_config,
 };
+use crate::tone3000_vm::{T3kTab, Tone3000Action, Tone3000State};
+
 use super::widgets::{
     ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_ELEVATED, BG_SURFACE,
     BORDER_DIM, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, led_dot,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum T3kTab {
-    Search,
-    Trending,
-    Latest,
-    Favorites,
-    Downloaded,
-    SavedLocal,
-}
+struct Tone3000GuiView<'a>(&'a mut Tone3000State);
 
-impl T3kTab {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Search => "Search",
-            Self::Trending => "Trending",
-            Self::Latest => "Latest",
-            Self::Favorites => "Favorites",
-            Self::Downloaded => "History",
-            Self::SavedLocal => "Saved Local",
-        }
+impl Deref for Tone3000GuiView<'_> {
+    type Target = Tone3000State;
+    fn deref(&self) -> &Self::Target {
+        self.0
     }
 }
 
-/// Actions emitted by the TONE3000 browser for `RigApp` to apply to the live audio engine.
-pub enum Tone3000Action {
-    AuditionModel {
-        path: PathBuf,
-        label: String,
-        is_full_rig: bool,
-    },
-    AuditionIr {
-        path: PathBuf,
-        label: String,
-    },
-    RevertAudition {
-        prev_model: Option<PathBuf>,
-        prev_ir: Option<PathBuf>,
-    },
-    SavedToLibrary {
-        path: PathBuf,
-        label: String,
-        is_ir: bool,
-    },
-    LoadSavedAsset {
-        path: PathBuf,
-        is_ir: bool,
-    },
-    Toast(String),
+impl DerefMut for Tone3000GuiView<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Independent modal visibility, loading, and settings toggle flags for the TONE3000 UI"
-)]
-pub struct Tone3000Browser {
-    pub open: bool,
-    controller: T3kController,
-    config: T3kConfig,
-    show_settings: bool,
-
-    user: Option<T3kUser>,
-    auth_in_progress: bool,
-    auth_error: Option<String>,
-
-    tab: T3kTab,
-    search: T3kSearchParams,
-    library_query: String,
-    tones: Vec<T3kTone>,
-    page: u32,
-    total_pages: u32,
-    total: u64,
-    loading_feed: bool,
-    feed_error: Option<String>,
-    search_forbidden: bool,
-    has_loaded_initial: bool,
-
-    selected_tone_id: Option<u64>,
-    models_cache: HashMap<u64, Vec<T3kModel>>,
-    loading_models_for: Option<u64>,
-    models_error: Option<String>,
-
-    busy_model: Option<(u64, DownloadPurpose)>,
-    auditioning_model_id: Option<u64>,
-    auditioning_label: Option<String>,
-    audition_snapshot: Option<(Option<PathBuf>, Option<PathBuf>)>,
+pub fn render_tone3000_window(
+    state: &mut Tone3000State,
+    ctx: &egui::Context,
+    active_model: Option<&PathBuf>,
+    active_ir: Option<&PathBuf>,
+) -> Vec<Tone3000Action> {
+    let saved_models = state.saved_models.clone();
+    let saved_irs = state.saved_irs.clone();
+    Tone3000GuiView(state).render(ctx, active_model, active_ir, &saved_models, &saved_irs)
 }
 
-impl Tone3000Browser {
-    pub fn new() -> Self {
-        let config = load_saved_config();
-        let tokens = load_saved_tokens();
-        let has_tokens = tokens.is_some();
-        let show_settings = !config.has_key();
-        let controller = T3kController::new(config.clone(), tokens);
-        if has_tokens {
-            controller.fetch_me();
-        }
-        Self {
-            open: false,
-            controller,
-            config,
-            show_settings,
-            user: None,
-            auth_in_progress: false,
-            auth_error: None,
-            tab: T3kTab::Search,
-            search: T3kSearchParams::default(),
-            library_query: String::new(),
-            tones: Vec::new(),
-            page: 1,
-            total_pages: 1,
-            total: 0,
-            loading_feed: false,
-            feed_error: None,
-            search_forbidden: false,
-            has_loaded_initial: false,
-            selected_tone_id: None,
-            models_cache: HashMap::new(),
-            loading_models_for: None,
-            models_error: None,
-            busy_model: None,
-            auditioning_model_id: None,
-            auditioning_label: None,
-            audition_snapshot: None,
-        }
-    }
-
-    /// Opens the browser pre-filtered to either NAM amps/pedals or Cabinet IRs.
-    pub fn open_for_format(&mut self, format: T3kFormatFilter) {
-        self.open = true;
-        self.tab = T3kTab::Search;
-        let changed = self.search.format != format;
-        self.search.format = format;
-        self.search.page = 1;
-        if self.user.is_some() && (changed || !self.has_loaded_initial) {
-            self.trigger_current_feed();
-        }
-    }
-
-    /// Polls background network/OAuth events and returns any rig actions to execute.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Dispatches all background TONE3000 OAuth, search, model-list, favorite, and download events"
-    )]
-    pub fn poll(&mut self) -> Vec<Tone3000Action> {
-        let mut actions = Vec::new();
-        for ev in self.controller.drain_events() {
-            match ev {
-                T3kEvent::AuthStarted => {
-                    self.auth_in_progress = true;
-                    self.auth_error = None;
-                }
-                T3kEvent::SignedIn { user } => {
-                    let welcome = format!("Connected to TONE3000 as @{}", user.username);
-                    self.user = Some(user);
-                    self.auth_in_progress = false;
-                    self.auth_error = None;
-                    self.show_settings = false;
-                    if self.open && !self.has_loaded_initial {
-                        self.trigger_current_feed();
-                    }
-                    actions.push(Tone3000Action::Toast(welcome));
-                }
-                T3kEvent::ToneSelected { user, tone, models } => {
-                    let id = tone.id;
-                    let title = tone.title.clone();
-                    self.user = Some(user);
-                    self.auth_in_progress = false;
-                    self.auth_error = None;
-                    self.show_settings = false;
-                    self.models_cache.insert(id, models);
-                    self.models_error = None;
-                    if !self.tones.iter().any(|t| t.id == id) {
-                        self.tones.insert(0, *tone);
-                    }
-                    self.selected_tone_id = Some(id);
-                    actions.push(Tone3000Action::Toast(format!(
-                        "Loaded from TONE3000: {title}"
-                    )));
-                }
-                T3kEvent::SignedOut => {
-                    self.user = None;
-                    self.auth_in_progress = false;
-                    self.tones.clear();
-                    self.models_cache.clear();
-                    self.selected_tone_id = None;
-                    self.has_loaded_initial = false;
-                    actions.push(Tone3000Action::Toast("Signed out of TONE3000".to_string()));
-                }
-                T3kEvent::AuthError(err) => {
-                    self.auth_in_progress = false;
-                    self.auth_error = Some(err);
-                }
-                T3kEvent::FeedLoaded {
-                    tones,
-                    page,
-                    total_pages,
-                    total,
-                } => {
-                    self.loading_feed = false;
-                    self.feed_error = None;
-                    self.search_forbidden = false;
-                    self.has_loaded_initial = true;
-                    self.tones = tones;
-                    self.page = page;
-                    self.total_pages = total_pages;
-                    self.total = total;
-                    // Auto-select first result if current selection is not in this page.
-                    let still_visible = self
-                        .selected_tone_id
-                        .is_some_and(|id| self.tones.iter().any(|t| t.id == id));
-                    if !still_visible {
-                        if let Some(first) = self.tones.first() {
-                            let id = first.id;
-                            let include_a2 = first.a2_models_count > 0;
-                            self.select_tone(id, include_a2);
-                        } else {
-                            self.selected_tone_id = None;
-                        }
-                    }
-                }
-                T3kEvent::FeedError { status, message } => {
-                    self.loading_feed = false;
-                    self.search_forbidden = status == Some(403) && self.tab == T3kTab::Search;
-                    self.feed_error = Some(message);
-                }
-                T3kEvent::ModelsLoaded { tone_id, models } => {
-                    if self.loading_models_for == Some(tone_id) {
-                        self.loading_models_for = None;
-                    }
-                    self.models_error = None;
-                    self.models_cache.insert(tone_id, models);
-                }
-                T3kEvent::ModelsError { tone_id, error } => {
-                    if self.loading_models_for == Some(tone_id) {
-                        self.loading_models_for = None;
-                    }
-                    self.models_error = Some(error);
-                }
-                T3kEvent::FavoriteUpdated {
-                    tone_id,
-                    is_favorite,
-                } => {
-                    if let Some(t) = self.tones.iter_mut().find(|t| t.id == tone_id) {
-                        t.is_favorite = is_favorite;
-                        if is_favorite {
-                            t.favorites_count = t.favorites_count.saturating_add(1);
-                        } else {
-                            t.favorites_count = t.favorites_count.saturating_sub(1);
-                        }
-                    }
-                }
-                T3kEvent::ModelReady {
-                    model_id,
-                    title,
-                    is_ir,
-                    is_full_rig,
-                    path,
-                    purpose,
-                } => {
-                    if self.busy_model.is_some_and(|(id, _)| id == model_id) {
-                        self.busy_model = None;
-                    }
-                    match purpose {
-                        DownloadPurpose::Audition => {
-                            self.auditioning_model_id = Some(model_id);
-                            self.auditioning_label = Some(title.clone());
-                            if is_ir {
-                                actions.push(Tone3000Action::AuditionIr { path, label: title });
-                            } else {
-                                actions.push(Tone3000Action::AuditionModel {
-                                    path,
-                                    label: title,
-                                    is_full_rig,
-                                });
-                            }
-                        }
-                        DownloadPurpose::SaveLocal => {
-                            self.auditioning_model_id = None;
-                            self.auditioning_label = None;
-                            self.audition_snapshot = None;
-                            actions.push(Tone3000Action::SavedToLibrary {
-                                path,
-                                label: title,
-                                is_ir,
-                            });
-                        }
-                    }
-                }
-                T3kEvent::DownloadError { model_id, error } => {
-                    if self.busy_model.is_some_and(|(id, _)| id == model_id) {
-                        self.busy_model = None;
-                    }
-                    self.models_error = Some(error);
-                }
-            }
-        }
-        actions
-    }
-
-    fn trigger_current_feed(&mut self) {
-        if self.tab == T3kTab::SavedLocal {
-            return;
-        }
-        self.loading_feed = true;
-        self.feed_error = None;
-        let req = match self.tab {
-            T3kTab::Search => T3kFeedRequest::Search(self.search.clone()),
-            T3kTab::Trending => T3kFeedRequest::Trending,
-            T3kTab::Latest => T3kFeedRequest::Latest,
-            T3kTab::Favorites => T3kFeedRequest::Favorites {
-                query: self.library_query.clone(),
-                page: self.page.max(1),
-            },
-            T3kTab::Downloaded => T3kFeedRequest::Downloaded {
-                query: self.library_query.clone(),
-                page: self.page.max(1),
-            },
-            T3kTab::SavedLocal => return,
-        };
-        self.controller.fetch_feed(req);
-    }
-
-    fn select_tone(&mut self, tone_id: u64, include_a2: bool) {
-        self.selected_tone_id = Some(tone_id);
-        self.models_error = None;
-        if !self.models_cache.contains_key(&tone_id) {
-            self.loading_models_for = Some(tone_id);
-            self.controller.fetch_models(tone_id, include_a2);
-        }
-    }
-
-    pub fn render(
+impl Tone3000GuiView<'_> {
+    fn render(
         &mut self,
         ctx: &egui::Context,
         active_model: Option<&PathBuf>,
@@ -362,11 +57,11 @@ impl Tone3000Browser {
         saved_irs: &[DiscoveredAsset],
     ) -> Vec<Tone3000Action> {
         let mut actions = Vec::new();
-        if !self.open {
+        if !self.open_gui {
             return actions;
         }
 
-        let mut open = self.open;
+        let mut open = self.open_gui;
         let screen = ctx.screen_rect().size();
         let win_size = Vec2::new(
             (screen.x - 40.0).clamp(640.0, 900.0),
@@ -421,7 +116,7 @@ impl Tone3000Browser {
                 }
             });
 
-        self.open = open;
+        self.open_gui = open;
         actions
     }
 

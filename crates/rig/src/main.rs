@@ -5,6 +5,8 @@
 //! exclusive audio engine.
 
 mod gui;
+mod tone3000;
+mod tone3000_vm;
 mod tui;
 
 use std::path::PathBuf;
@@ -13,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use rig_session::RigSession;
+use tone3000_vm::Tone3000State;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UiMode {
@@ -86,30 +89,34 @@ fn main() {
     }
 
     let session = Arc::new(Mutex::new(RigSession::new()));
+    let tone3000 = Arc::new(Mutex::new(Tone3000State::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
 
     match cli.mode {
         UiMode::Gui => {
-            if let Err(err) = gui::run_gui(session, shutdown, cli.screenshot_path, false) {
+            if let Err(err) = gui::run_gui(session, tone3000, shutdown, cli.screenshot_path, false)
+            {
                 eprintln!("GUI error: {err}");
             }
         }
         UiMode::Tui => {
-            if let Err(err) = tui::run_tui(session, shutdown, true) {
+            if let Err(err) = tui::run_tui(session, tone3000, shutdown, true) {
                 eprintln!("TUI error: {err}");
             }
         }
         UiMode::Both => {
             let tui_session = Arc::clone(&session);
+            let tui_t3k = Arc::clone(&tone3000);
             let tui_shutdown = Arc::clone(&shutdown);
             let tui_handle = thread::spawn(move || {
-                if let Err(err) = tui::run_tui(tui_session, tui_shutdown, false) {
+                if let Err(err) = tui::run_tui(tui_session, tui_t3k, tui_shutdown, false) {
                     eprintln!("TUI error: {err}");
                 }
             });
 
             if let Err(err) = gui::run_gui(
                 Arc::clone(&session),
+                Arc::clone(&tone3000),
                 Arc::clone(&shutdown),
                 cli.screenshot_path,
                 true,
