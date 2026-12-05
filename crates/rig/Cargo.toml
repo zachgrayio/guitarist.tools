@@ -1,19 +1,26 @@
 [package]
-name = "rig-egui"
+name = "rig"
 version = "0.1.0"
 license = "MIT"
-description = "Standalone GPU-accelerated NeuralDSP-style native NAM guitar rig powered by egui and rig-core"
+description = "Unified standalone NAM guitar rig with GPU egui GUI and Ratatui terminal UI sharing one live audio session"
 edition = "2024"
 rust-version = "1.100.1"
 
+[[bin]]
+name = "rig"
+path = "src/main.rs"
+
 [dependencies]
 rig-core = { path = "../rig-core" }
+rig-session = { path = "../rig-session" }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.15"
+ratatui = "0.29"
+tui-scrollview = "0.5"
+crossterm = "0.28"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-crossbeam-channel = "0.5.17"
 
 [profile.dev]
 debug = "line-tables-only"
