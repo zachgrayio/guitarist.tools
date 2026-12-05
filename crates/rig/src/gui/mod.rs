@@ -1,6 +1,8 @@
 //! GPU-accelerated `egui` frontend backed by the shared headless `RigSession`.
 
 pub mod app;
+pub mod tone3000;
+pub mod tone3000_ui;
 pub mod widgets;
 
 use std::path::{Path, PathBuf};
@@ -102,8 +104,8 @@ pub fn run_gui(
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Guitarist.tools — NAM Rig")
-            .with_inner_size([1120.0, 520.0])
-            .with_min_inner_size([880.0, 460.0]),
+            .with_inner_size([1240.0, 740.0])
+            .with_min_inner_size([960.0, 580.0]),
         ..Default::default()
     };
 

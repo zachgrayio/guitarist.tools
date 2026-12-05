@@ -20,10 +20,13 @@ use rig_core::metronome::{
 use rig_core::rig::engine::LiveRigDriverOption;
 use rig_core::rig::gate::{INPUT_GATE_MAX_DB, INPUT_GATE_MIN_DB, INPUT_GATE_OFF_DB};
 use rig_session::{
-    AMP_NODE_ID, BUFFER_SIZES, CAB_NODE_ID, ChainBlock, GATE_NODE_ID, PEDAL_CATALOG, PedalCategory,
-    PedalPosition, Rgb, RigPresetFile, RigSession, find_pedal_def, pedal_sync_meta,
+    AMP_NODE_ID, BUFFER_SIZES, CAB_NODE_ID, ChainBlock, DiscoveredAsset, GATE_NODE_ID,
+    PEDAL_CATALOG, PedalCategory, PedalPosition, Rgb, RigPresetFile, RigSession,
+    discover_user_library_assets, find_pedal_def, pedal_sync_meta,
 };
 
+use super::tone3000::{T3kFormatFilter, user_library_dirs};
+use super::tone3000_ui::{Tone3000Action, Tone3000Browser};
 use super::widgets::{
     ACCENT_AMBER, ACCENT_CYAN, ACCENT_GREEN, ACCENT_RED, BG_CANVAS, BG_ELEVATED, BG_SURFACE,
     BORDER_DIM, KnobStyle, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TileIcon, TileSpec,
@@ -60,6 +63,9 @@ struct GuiState {
     show_add_pedal: bool,
     insert_index: usize,
     dual_mode: bool,
+    saved_models: Vec<DiscoveredAsset>,
+    saved_irs: Vec<DiscoveredAsset>,
+    tone3000: Tone3000Browser,
     screenshot_path: Option<PathBuf>,
     screenshot_frames: u32,
     screenshot_requested: bool,
@@ -72,12 +78,14 @@ pub struct RigGuiApp {
 }
 
 impl RigGuiApp {
-    pub const fn new(
+    pub fn new(
         session: Arc<Mutex<RigSession>>,
         shutdown: Arc<AtomicBool>,
         screenshot_path: Option<PathBuf>,
         dual_mode: bool,
     ) -> Self {
+        let (lib_models_dir, lib_irs_dir) = user_library_dirs();
+        let (saved_models, saved_irs) = discover_user_library_assets(&lib_models_dir, &lib_irs_dir);
         Self {
             session,
             shutdown,
@@ -86,6 +94,9 @@ impl RigGuiApp {
                 show_add_pedal: false,
                 insert_index: 2,
                 dual_mode,
+                saved_models,
+                saved_irs,
+                tone3000: Tone3000Browser::new(),
                 screenshot_path,
                 screenshot_frames: 0,
                 screenshot_requested: false,
@@ -113,6 +124,69 @@ impl DerefMut for GuiFrame<'_> {
 }
 
 impl GuiFrame<'_> {
+    fn refresh_user_library(&mut self) {
+        let (models_dir, irs_dir) = user_library_dirs();
+        let (saved_models, saved_irs) = discover_user_library_assets(&models_dir, &irs_dir);
+        self.ui.saved_models = saved_models;
+        self.ui.saved_irs = saved_irs;
+    }
+
+    fn apply_tone3000_actions(&mut self, actions: Vec<Tone3000Action>) {
+        for action in actions {
+            match action {
+                Tone3000Action::AuditionModel {
+                    path,
+                    label,
+                    is_full_rig,
+                } => {
+                    self.controller.load_model(Some(path));
+                    if is_full_rig && self.params.cab_enabled {
+                        self.params.cab_enabled = false;
+                        self.params_dirty = true;
+                    }
+                    self.set_toast(format!("Auditioning: {label}"));
+                }
+                Tone3000Action::AuditionIr { path, label } => {
+                    if !self.params.cab_enabled {
+                        self.params.cab_enabled = true;
+                        self.params_dirty = true;
+                    }
+                    self.controller.load_ir(Some(path));
+                    self.set_toast(format!("Auditioning IR: {label}"));
+                }
+                Tone3000Action::RevertAudition {
+                    prev_model,
+                    prev_ir,
+                } => {
+                    self.controller.load_model(prev_model);
+                    self.controller.load_ir(prev_ir);
+                    self.set_toast("Reverted to previous Amp/Cab");
+                }
+                Tone3000Action::SavedToLibrary { path, label, is_ir } => {
+                    self.refresh_user_library();
+                    if is_ir {
+                        if !self.params.cab_enabled {
+                            self.params.cab_enabled = true;
+                            self.params_dirty = true;
+                        }
+                        self.controller.load_ir(Some(path));
+                    } else {
+                        self.controller.load_model(Some(path));
+                    }
+                    self.set_toast(format!("Saved locally: {label}"));
+                }
+                Tone3000Action::LoadSavedAsset { path, is_ir } => {
+                    if is_ir {
+                        self.controller.load_ir(Some(path));
+                    } else {
+                        self.controller.load_model(Some(path));
+                    }
+                }
+                Tone3000Action::Toast(msg) => self.set_toast(msg),
+            }
+        }
+    }
+
     fn handle_screenshot_capture(&mut self, ctx: &egui::Context) {
         let Some(ref out_path) = self.ui.screenshot_path else {
             return;
@@ -223,12 +297,16 @@ impl eframe::App for RigGuiApp {
             ui: &mut self.ui,
         };
         frame.poll();
+        let t3k_poll = frame.ui.tone3000.poll();
+        frame.apply_tone3000_actions(t3k_poll);
         frame.handle_screenshot_capture(ctx);
 
         if frame.status.running || frame.busy_audio {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if frame.ui.dual_mode {
             ctx.request_repaint_after(Duration::from_millis(33));
+        } else if frame.ui.tone3000.open {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
 
         frame.render_top_bar(ctx);
@@ -260,6 +338,18 @@ impl eframe::App for RigGuiApp {
         frame.render_audio_settings_window(ctx);
         frame.render_add_pedal_window(ctx);
         frame.render_tuner_window(ctx);
+        let active_model = frame.active_model_path.clone();
+        let active_ir = frame.active_ir_path.clone();
+        let saved_models = frame.ui.saved_models.clone();
+        let saved_irs = frame.ui.saved_irs.clone();
+        let t3k_ui_actions = frame.ui.tone3000.render(
+            ctx,
+            active_model.as_ref(),
+            active_ir.as_ref(),
+            &saved_models,
+            &saved_irs,
+        );
+        frame.apply_tone3000_actions(t3k_ui_actions);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1809,6 +1899,16 @@ impl GuiFrame<'_> {
                             self.controller.load_model(Some(asset.path.clone()));
                         }
                     }
+                    if !self.ui.saved_models.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new("Saved Library").size(10.0).color(TEXT_MUTED));
+                        for asset in &self.ui.saved_models {
+                            let sel = self.active_model_path.as_ref() == Some(&asset.path);
+                            if ui.selectable_label(sel, &asset.label).clicked() {
+                                self.controller.load_model(Some(asset.path.clone()));
+                            }
+                        }
+                    }
                 });
 
             if ui.button("Browse .nam...").clicked()
@@ -1817,6 +1917,12 @@ impl GuiFrame<'_> {
                     .pick_file()
             {
                 self.controller.load_model(Some(path));
+            }
+            if ui
+                .button(RichText::new("TONE3000...").color(ACCENT_CYAN))
+                .clicked()
+            {
+                self.ui.tone3000.open_for_format(T3kFormatFilter::Nam);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1999,6 +2105,16 @@ impl GuiFrame<'_> {
                             self.controller.load_ir(Some(asset.path.clone()));
                         }
                     }
+                    if !self.ui.saved_irs.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new("Saved Library").size(10.0).color(TEXT_MUTED));
+                        for asset in &self.ui.saved_irs {
+                            let sel = self.active_ir_path.as_ref() == Some(&asset.path);
+                            if ui.selectable_label(sel, &asset.label).clicked() {
+                                self.controller.load_ir(Some(asset.path.clone()));
+                            }
+                        }
+                    }
                 });
 
             if ui.button("Browse .wav...").clicked()
@@ -2007,6 +2123,12 @@ impl GuiFrame<'_> {
                     .pick_file()
             {
                 self.controller.load_ir(Some(path));
+            }
+            if ui
+                .button(RichText::new("TONE3000...").color(ACCENT_CYAN))
+                .clicked()
+            {
+                self.ui.tone3000.open_for_format(T3kFormatFilter::Ir);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2589,8 +2711,9 @@ impl GuiFrame<'_> {
         }
         let mut open = self.ui.show_add_pedal;
         let mut added_kind: Option<&'static str> = None;
+        let mut open_t3k: Option<T3kFormatFilter> = None;
 
-        egui::Window::new("Add Pedal to Chain")
+        egui::Window::new("Add Block to Chain")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -2619,7 +2742,49 @@ impl GuiFrame<'_> {
                     });
                     ui.add_space(6.0);
                 }
+
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("TONE3000 Cloud Captures & IRs")
+                        .strong()
+                        .color(ACCENT_AMBER),
+                );
+                ui.horizontal(|ui| {
+                    let nam_btn = egui::Button::new(
+                        RichText::new("TONE3000 NAM Capture...")
+                            .color(TEXT_PRIMARY)
+                            .size(11.5),
+                    )
+                    .fill(BG_ELEVATED)
+                    .stroke(Stroke::new(1.2_f32, ACCENT_AMBER))
+                    .min_size(Vec2::new(220.0, 28.0));
+                    if ui.add(nam_btn).clicked() {
+                        open_t3k = Some(T3kFormatFilter::Nam);
+                    }
+
+                    let ir_btn = egui::Button::new(
+                        RichText::new("TONE3000 Cabinet IR...")
+                            .color(TEXT_PRIMARY)
+                            .size(11.5),
+                    )
+                    .fill(BG_ELEVATED)
+                    .stroke(Stroke::new(1.2_f32, Color32::from_rgb(129, 140, 248)))
+                    .min_size(Vec2::new(220.0, 28.0));
+                    if ui.add(ir_btn).clicked() {
+                        open_t3k = Some(T3kFormatFilter::Ir);
+                    }
+                });
             });
+
+        if let Some(fmt) = open_t3k {
+            self.selected_id = match fmt {
+                T3kFormatFilter::Nam => AMP_NODE_ID,
+                T3kFormatFilter::Ir => CAB_NODE_ID,
+            };
+            self.ui.tone3000.open_for_format(fmt);
+            open = false;
+        }
 
         if let Some(kind) = added_kind {
             let idx = self.ui.insert_index;
