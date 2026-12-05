@@ -21,6 +21,7 @@ pub const GRID_SLOTS: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoomLevel {
     Auto,
+    Mini,
     Compact,
     Normal,
     Large,
@@ -31,6 +32,7 @@ impl ZoomLevel {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
+            Self::Mini => "-1x",
             Self::Compact => "1x",
             Self::Normal => "2x",
             Self::Large => "3x",
@@ -40,6 +42,7 @@ impl ZoomLevel {
 
     pub const fn zoom_in(self) -> Self {
         match self {
+            Self::Mini => Self::Compact,
             Self::Compact => Self::Normal,
             Self::Auto | Self::Normal => Self::Large,
             Self::Large | Self::ExtraLarge => Self::ExtraLarge,
@@ -50,7 +53,8 @@ impl ZoomLevel {
         match self {
             Self::ExtraLarge => Self::Large,
             Self::Large => Self::Normal,
-            Self::Auto | Self::Normal | Self::Compact => Self::Compact,
+            Self::Auto | Self::Normal => Self::Compact,
+            Self::Compact | Self::Mini => Self::Mini,
         }
     }
 
@@ -59,19 +63,20 @@ impl ZoomLevel {
         match self {
             Self::Auto => {
                 let w = if viewport.width >= 155 {
-                    26
+                    28
                 } else if viewport.width >= 115 {
-                    21
+                    24
                 } else {
-                    17
+                    21
                 };
-                let h = if viewport.height >= 28 { 7 } else { 6 };
+                let h = if viewport.height >= 26 { 7 } else { 6 };
                 (w, h)
             }
-            Self::Compact => (17, 5),
-            Self::Normal => (21, 6),
-            Self::Large => (26, 7),
-            Self::ExtraLarge => (31, 8),
+            Self::Mini => (17, 5),
+            Self::Compact => (21, 6),
+            Self::Normal => (25, 7),
+            Self::Large => (29, 8),
+            Self::ExtraLarge => (34, 9),
         }
     }
 }
@@ -373,6 +378,24 @@ impl TuiApp {
     ) -> Option<&'a mut ChainBlock> {
         let id = (*self.slots.get(slot_idx)?)?;
         session.chain.iter_mut().find(|b| b.id() == id)
+    }
+
+    /// Number of pedalboard slots currently visible between `IN` and `OUT`.
+    /// Defaults to 2 full rows; once filled, expands by 1 cell at a time so there is
+    /// always at least one `+` slot before `OUT` (up to `GRID_SLOTS`).
+    pub fn visible_slots(&self) -> usize {
+        let cols = self.grid_cols.max(1);
+        let highest_occ = self
+            .slots
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |i| i + 1);
+        let min_cells = cols * 2;
+        let needed_cells = 1 + highest_occ + 1 + 1; // IN + active + at least one '+' + OUT
+        min_cells
+            .max(needed_cells)
+            .min(GRID_SLOTS + 2)
+            .saturating_sub(2)
     }
 
     pub fn is_slot_pre_amp(&self, slot_idx: usize) -> bool {
@@ -1150,11 +1173,12 @@ impl TuiApp {
             }
             KeyCode::Right => {
                 let coarse = shift || alt;
+                let max_slot = self.visible_slots().saturating_sub(1);
                 match self.focus {
                     FocusPane::Grid => {
-                        if coarse && self.cursor + 1 < GRID_SLOTS {
+                        if coarse && self.cursor < max_slot {
                             self.move_slot(session, self.cursor, self.cursor + 1);
-                        } else if self.cursor + 1 < GRID_SLOTS {
+                        } else if self.cursor < max_slot {
                             self.cursor += 1;
                             self.inspector_idx = 0;
                         }
@@ -1186,9 +1210,10 @@ impl TuiApp {
             }
             KeyCode::Down => {
                 let move_block = shift || alt;
+                let vis = self.visible_slots();
                 match self.focus {
                     FocusPane::Grid => {
-                        if self.cursor + cols < GRID_SLOTS {
+                        if self.cursor + cols < vis {
                             if move_block {
                                 self.move_slot(session, self.cursor, self.cursor + cols);
                             } else {
@@ -1791,7 +1816,9 @@ mod tests {
 
     #[test]
     fn zoom_level_cycles_and_clamps() {
-        assert_eq!(ZoomLevel::Compact.zoom_out(), ZoomLevel::Compact);
+        assert_eq!(ZoomLevel::Mini.zoom_out(), ZoomLevel::Mini);
+        assert_eq!(ZoomLevel::Mini.zoom_in(), ZoomLevel::Compact);
+        assert_eq!(ZoomLevel::Compact.zoom_out(), ZoomLevel::Mini);
         assert_eq!(ZoomLevel::Compact.zoom_in(), ZoomLevel::Normal);
         assert_eq!(ZoomLevel::Auto.zoom_in(), ZoomLevel::Large);
         assert_eq!(ZoomLevel::Large.zoom_in(), ZoomLevel::ExtraLarge);
@@ -1801,9 +1828,21 @@ mod tests {
 
     #[test]
     fn zoom_auto_cell_size_adapts_to_viewport() {
-        assert_eq!(ZoomLevel::Auto.cell_size(Rect::new(0, 0, 100, 24)), (17, 6));
-        assert_eq!(ZoomLevel::Auto.cell_size(Rect::new(0, 0, 120, 24)), (21, 6));
-        assert_eq!(ZoomLevel::Auto.cell_size(Rect::new(0, 0, 160, 32)), (26, 7));
+        assert_eq!(ZoomLevel::Auto.cell_size(Rect::new(0, 0, 100, 24)), (21, 6));
+        assert_eq!(ZoomLevel::Auto.cell_size(Rect::new(0, 0, 120, 24)), (24, 6));
+        assert_eq!(ZoomLevel::Auto.cell_size(Rect::new(0, 0, 160, 32)), (28, 7));
+    }
+
+    #[test]
+    fn visible_slots_defaults_to_two_rows_and_auto_expands() {
+        let session = RigSession::new();
+        let mut app = TuiApp::new(&session);
+        app.grid_cols = 7;
+        // 7 cols * 2 rows = 14 cells -> 12 slots between IN and OUT
+        assert_eq!(app.visible_slots(), 12);
+        // Occupy slot 11 (filling both rows) -> expands by 1 so at least one '+' remains before OUT
+        app.slots[11] = Some(99);
+        assert_eq!(app.visible_slots(), 13);
     }
 
     #[test]

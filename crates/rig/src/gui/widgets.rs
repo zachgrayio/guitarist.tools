@@ -25,7 +25,6 @@ pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 240, 248);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(166, 174, 190);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(108, 116, 134);
 
-pub const TILE_W: f32 = 110.0;
 pub const TILE_H: f32 = 98.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -63,11 +62,16 @@ pub struct TileInteraction {
     clippy::too_many_lines,
     reason = "Custom GPU-painted Quad Cortex tile with selection halo, icon, labels, and LED pill"
 )]
-pub fn cortex_grid_tile(ui: &mut Ui, drag_payload: u64, spec: &TileSpec<'_>) -> TileInteraction {
+pub fn cortex_grid_tile(
+    ui: &mut Ui,
+    tile_w: f32,
+    drag_payload: u64,
+    spec: &TileSpec<'_>,
+) -> TileInteraction {
     let mut clicked_select = false;
     let mut clicked_bypass = false;
 
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(TILE_W, TILE_H), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, TILE_H), Sense::click_and_drag());
     let pill_rect = Rect::from_min_max(
         Pos2::new(rect.left() + 18.0, rect.bottom() - 22.0),
         Pos2::new(rect.right() - 18.0, rect.bottom() - 7.0),
@@ -259,74 +263,77 @@ pub fn cortex_grid_tile(ui: &mut Ui, drag_payload: u64, spec: &TileSpec<'_>) -> 
     }
 }
 
-/// Clean empty Quad Cortex `+` slot along the signal wire.
-pub fn cortex_empty_slot(ui: &mut Ui) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(56.0, TILE_H), Sense::click());
+/// Uniform full-size empty `+` grid cell matching active tile dimensions.
+pub fn cortex_empty_slot(ui: &mut Ui, tile_w: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, TILE_H), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let hovered = resp.hovered();
-        let box_rect = Rect::from_center_size(rect.center(), Vec2::new(46.0, 46.0));
-
-        // Signal wire passing straight through
-        let wire = Stroke::new(1.8_f32, WIRE_COLOR);
-        p.line_segment(
-            [
-                Pos2::new(rect.left(), rect.center().y),
-                Pos2::new(box_rect.left(), rect.center().y),
-            ],
-            wire,
-        );
-        p.line_segment(
-            [
-                Pos2::new(box_rect.right(), rect.center().y),
-                Pos2::new(rect.right(), rect.center().y),
-            ],
-            wire,
-        );
-
         let bg = if hovered {
-            Color32::from_rgb(26, 30, 40)
+            Color32::from_rgb(24, 28, 38)
         } else {
-            Color32::from_rgb(16, 18, 24)
+            Color32::from_rgb(14, 16, 22)
         };
-        let stroke = Stroke::new(1.2_f32, if hovered { ACCENT_CYAN } else { BORDER_DIM });
-        p.rect_filled(box_rect, CornerRadius::same(8), bg);
-        p.rect_stroke(box_rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+        let stroke = Stroke::new(
+            if hovered { 1.4_f32 } else { 1.0_f32 },
+            if hovered { ACCENT_CYAN } else { BORDER_DIM },
+        );
+        p.rect_filled(rect, CornerRadius::same(8), bg);
+        p.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
 
-        let c = box_rect.center();
-        let plus = Stroke::new(1.6_f32, if hovered { ACCENT_CYAN } else { TEXT_MUTED });
-        p.line_segment([Pos2::new(c.x - 6.0, c.y), Pos2::new(c.x + 6.0, c.y)], plus);
-        p.line_segment([Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 6.0)], plus);
+        let c = rect.center();
+        let plus = Stroke::new(1.8_f32, if hovered { ACCENT_CYAN } else { TEXT_MUTED });
+        p.line_segment([Pos2::new(c.x - 7.0, c.y), Pos2::new(c.x + 7.0, c.y)], plus);
+        p.line_segment([Pos2::new(c.x, c.y - 7.0), Pos2::new(c.x, c.y + 7.0)], plus);
     }
     resp.on_hover_text("Click to add a pedal here, or drag a block onto the grid")
 }
 
-/// Circular IN / OUT endpoint node on the Quad Cortex grid.
-pub fn cortex_endpoint_node(ui: &mut Ui, label: &str, sub: &str, accent: Color32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(58.0, TILE_H), Sense::click());
+/// Uniform square/rounded-rect IN / OUT endpoint tile matching the signal grid.
+pub fn cortex_endpoint_node(
+    ui: &mut Ui,
+    tile_w: f32,
+    label: &str,
+    sub: &str,
+    accent: Color32,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, TILE_H), Sense::click());
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        let c = Pos2::new(rect.center().x, rect.center().y - 4.0);
         let hovered = resp.hovered();
-        p.circle_filled(c, 22.0, Color32::from_rgb(18, 20, 26));
-        p.circle_stroke(
-            c,
-            22.0,
+        let fill = if hovered {
+            Color32::from_rgb(24, 28, 38)
+        } else {
+            Color32::from_rgb(16, 18, 25)
+        };
+        p.rect_filled(rect, CornerRadius::same(8), fill);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(8),
             Stroke::new(if hovered { 1.8_f32 } else { 1.3_f32 }, accent),
+            StrokeKind::Inside,
+        );
+        p.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.left() + 10.0, rect.top() + 1.0),
+                Pos2::new(rect.right() - 10.0, rect.top() + 4.0),
+            ),
+            CornerRadius::same(2),
+            accent,
         );
         p.text(
-            c,
+            Pos2::new(rect.center().x, rect.center().y - 8.0),
             Align2::CENTER_CENTER,
             label,
-            FontId::monospace(10.5),
-            TEXT_PRIMARY,
+            FontId::monospace(12.5),
+            accent,
         );
         p.text(
-            Pos2::new(rect.center().x, rect.bottom() - 10.0),
+            Pos2::new(rect.center().x, rect.center().y + 12.0),
             Align2::CENTER_CENTER,
             sub,
-            FontId::monospace(8.5),
-            TEXT_MUTED,
+            FontId::monospace(10.0),
+            TEXT_PRIMARY,
         );
     }
     resp

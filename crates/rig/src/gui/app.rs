@@ -516,16 +516,24 @@ impl GuiFrame<'_> {
 
         grid_frame.show(ui, |ui| {
             paint_grid_backdrop(ui, ui.max_rect());
-            let avail_w = ui.available_width().max(240.0);
-            // Responsive wrapping rows/cols with vertical scrollbar (matching TUI grid)
-            let cols = ((avail_w + 16.0) / 162.0).floor().clamp(2.0, 8.0) as usize;
-            let chain_len = self.chain.len();
-            // Build flat list of grid entries: IN + chain blocks + empty "+" slots + OUT
-            let min_slots = (cols * 2).max(chain_len + 3);
-            let total_slots = min_slots.min(32);
-            let empty_count = total_slots.saturating_sub(chain_len + 2).max(1);
+            let avail_w = (ui.available_width() - 12.0).max(240.0);
+            let gap_x = 14.0_f32;
+            let target_tile_w = 148.0_f32;
+            // Responsive wrapping rows/cols across the full viewport width (no hard 8-col cap)
+            let cols = ((avail_w + gap_x) / (target_tile_w + gap_x))
+                .floor()
+                .max(2.0) as usize;
+            let tile_w =
+                ((avail_w - (cols.saturating_sub(1) as f32) * gap_x) / cols as f32).max(108.0);
 
-            let mut items = Vec::with_capacity(chain_len + empty_count + 2);
+            let chain_len = self.chain.len();
+            // Default to 2 full rows; once filled, grow by 1 cell so '+' stays before OUT
+            let min_cells = cols * 2;
+            let needed_cells = 1 + chain_len + 1 + 1;
+            let total_cells = min_cells.max(needed_cells).min(34);
+            let empty_count = total_cells.saturating_sub(chain_len + 2);
+
+            let mut items = Vec::with_capacity(total_cells);
             items.push(GridItem::InEndpoint);
             for idx in 0..chain_len {
                 items.push(GridItem::Block(idx));
@@ -549,11 +557,15 @@ impl GuiFrame<'_> {
                                 match *item {
                                     GridItem::InEndpoint => {
                                         let in_sub = format!("CH {}", self.input_channel + 1);
-                                        if cortex_endpoint_node(ui, "IN", &in_sub, ACCENT_AMBER)
-                                            .on_hover_text(
-                                                "Click to configure input device & channel",
-                                            )
-                                            .clicked()
+                                        if cortex_endpoint_node(
+                                            ui,
+                                            tile_w,
+                                            "IN",
+                                            &in_sub,
+                                            ACCENT_AMBER,
+                                        )
+                                        .on_hover_text("Click to configure input device & channel")
+                                        .clicked()
                                         {
                                             self.refresh_devices();
                                             self.ui.show_audio_settings = true;
@@ -563,6 +575,7 @@ impl GuiFrame<'_> {
                                         let block = &self.chain[idx];
                                         self.render_grid_block(
                                             ui,
+                                            tile_w,
                                             block,
                                             &amp_label,
                                             &ir_label,
@@ -570,7 +583,7 @@ impl GuiFrame<'_> {
                                         );
                                     }
                                     GridItem::EmptySlot(insert_at) => {
-                                        if cortex_empty_slot(ui).clicked() {
+                                        if cortex_empty_slot(ui, tile_w).clicked() {
                                             actions.push(GridAction::OpenAddAt(insert_at));
                                         }
                                     }
@@ -580,11 +593,15 @@ impl GuiFrame<'_> {
                                             self.output_pair * 2 + 1,
                                             self.output_pair * 2 + 2
                                         );
-                                        if cortex_endpoint_node(ui, "OUT", &out_sub, ACCENT_GREEN)
-                                            .on_hover_text(
-                                                "Click to configure output device & pair",
-                                            )
-                                            .clicked()
+                                        if cortex_endpoint_node(
+                                            ui,
+                                            tile_w,
+                                            "OUT",
+                                            &out_sub,
+                                            ACCENT_GREEN,
+                                        )
+                                        .on_hover_text("Click to configure output device & pair")
+                                        .clicked()
                                         {
                                             self.refresh_devices();
                                             self.ui.show_audio_settings = true;
@@ -592,7 +609,7 @@ impl GuiFrame<'_> {
                                     }
                                 }
                                 if col_idx + 1 < row_slice.len() && global_idx + 1 < total_items {
-                                    cortex_wire(ui, 16.0);
+                                    cortex_wire(ui, gap_x);
                                 }
                             }
                         });
@@ -612,6 +629,7 @@ impl GuiFrame<'_> {
     fn render_grid_block(
         &self,
         ui: &mut Ui,
+        tile_w: f32,
         block: &ChainBlock,
         amp_label: &str,
         ir_label: &str,
@@ -706,7 +724,7 @@ impl GuiFrame<'_> {
             }
         };
 
-        let inter = cortex_grid_tile(ui, id, &spec);
+        let inter = cortex_grid_tile(ui, tile_w, id, &spec);
         if inter.clicked_bypass {
             actions.push(GridAction::ToggleBypass(id));
         } else if inter.clicked_select {

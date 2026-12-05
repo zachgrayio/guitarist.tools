@@ -17,8 +17,7 @@ use rig_session::{ChainBlock, PedalPosition, Rgb, RigSession, find_pedal_def, pe
 use tui_scrollview::{ScrollView, ScrollbarVisibility};
 
 use super::app::{
-    CellHit, FocusPane, GRID_SLOTS, GridKnobHit, ModalOverlay, ParamHit, PedalCategoryFilter,
-    TuiApp,
+    CellHit, FocusPane, GridKnobHit, ModalOverlay, ParamHit, PedalCategoryFilter, TuiApp,
 };
 use super::knob::{KnobProps, MiniFaderKnob};
 
@@ -536,8 +535,7 @@ fn render_wrapping_grid(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, ses
         )
     } else {
         format!(
-            " SIGNAL CHAIN ─ {} slots │ {} cols │ Zoom {} │ Drag tiles or faders ",
-            GRID_SLOTS,
+            " SIGNAL CHAIN ─ {} cols │ Zoom {} │ Drag tiles or faders ",
             app.grid_cols,
             app.zoom.label()
         )
@@ -568,20 +566,24 @@ fn render_wrapping_grid(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, ses
     let gap_y = 1u16;
     let step_x = raw_w + gap_x;
 
-    let total_cells = GRID_SLOTS + 2; // IN endpoint + 32 slots + OUT endpoint
-    let cols = ((usize::from(avail_w) + usize::from(gap_x)) / usize::from(step_x)).clamp(1, 8);
+    let cols = ((usize::from(avail_w) + usize::from(gap_x)) / usize::from(step_x)).clamp(1, 10);
     app.grid_cols = cols;
+    let visible_slots = app.visible_slots();
+    let total_cells = visible_slots + 2; // IN endpoint + visible slots + OUT endpoint
     let tile_w = ((avail_w.saturating_sub((cols as u16 - 1) * gap_x)) / cols as u16).max(10);
     let rows = total_cells.div_ceil(cols);
 
     let content_w = avail_w;
-    let content_h = (rows as u16) * (tile_h + gap_y);
+    let content_h = ((rows as u16) * (tile_h + gap_y)).max(inner.height);
     let mut scroll_view = ScrollView::new(Size::new(content_w, content_h))
         .horizontal_scrollbar_visibility(ScrollbarVisibility::Never)
         .vertical_scrollbar_visibility(ScrollbarVisibility::Automatic);
 
     let scroll_off = app.scroll_state.offset();
     let buf = scroll_view.buf_mut();
+    Block::default()
+        .style(Style::default().bg(BG_DARK))
+        .render(Rect::new(0, 0, content_w, content_h), buf);
 
     for cell_idx in 0..total_cells {
         let r = cell_idx / cols;
@@ -619,7 +621,7 @@ fn render_wrapping_grid(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, ses
                 let active_wire = if cell_idx == 0 {
                     app.slots[0].is_some()
                 } else if cell_idx == total_cells - 2 {
-                    app.slots[GRID_SLOTS - 1].is_some()
+                    app.slots[visible_slots.saturating_sub(1)].is_some()
                 } else {
                     app.slots[cell_idx - 1].is_some() && app.slots[cell_idx].is_some()
                 };
@@ -673,10 +675,6 @@ fn render_endpoint_tile(buf: &mut Buffer, rect: Rect, title: &str, subtitle: &st
         .title(Span::styled(
             format!(" {title} "),
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
-        ))
-        .title_bottom(Span::styled(
-            " Click: Audio ",
-            Style::default().fg(TEXT_MUTED),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
