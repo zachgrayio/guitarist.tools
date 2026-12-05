@@ -1,4 +1,4 @@
-//! NeuralDSP / Quad Cortex-styled egui browser for TONE3000:
+//! `NeuralDSP` / Quad Cortex-styled egui browser for TONE3000:
 //! Search → Live Audition → Save Locally.
 
 use std::collections::HashMap;

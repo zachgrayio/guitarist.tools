@@ -1415,6 +1415,7 @@ fn open_system_browser(url: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[expect(clippy::expect_used, reason = "Unit test assertions")]
 mod tests {
     use super::*;
 
