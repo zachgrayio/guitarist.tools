@@ -283,7 +283,7 @@ fn render_transport_bar(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, ses
     let beats = session.status.metronome.beats_per_bar.clamp(1, 12);
     let cur_beat = session.status.metronome.beat_in_bar;
     let bpm_txt = format!(" {:3.0} BPM ", metro.bpm);
-    let tap_txt = " [t] TAP ";
+    let tap_txt = " [b] TAP ";
     let sig_txt = format!(
         " {}/{} ",
         metro.time_sig.numerator, metro.time_sig.denominator
@@ -413,7 +413,7 @@ fn render_transport_bar(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, ses
 
 fn build_live_tuner_spans(session: &RigSession) -> (Vec<Span<'static>>, u16) {
     if !session.live_tuner_enabled {
-        let txt = " [T] TUNER OFF ";
+        let txt = " [t] TUNER OFF ";
         return (
             vec![Span::styled(
                 txt,
@@ -425,7 +425,7 @@ fn build_live_tuner_spans(session: &RigSession) -> (Vec<Span<'static>>, u16) {
 
     session.active_tuner_readout().map_or_else(
         || {
-            let txt = " [T] TUNER  --  [────│────] ";
+            let txt = " [t] TUNER  --  [────│────] ";
             (
                 vec![Span::styled(
                     txt,
@@ -456,7 +456,7 @@ fn build_live_tuner_spans(session: &RigSession) -> (Vec<Span<'static>>, u16) {
                 }
             }
             gauge.push(']');
-            let note_str = format!(" [T] {:<3} ", r.note_name);
+            let note_str = format!(" [t] {:<3} ", r.note_name);
             let cents_str = format!("{:+5.1}¢ ", r.smoothed_cents);
             let total = note_str.chars().count() + cents_str.chars().count() + 11 + 1;
             (
@@ -1143,7 +1143,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, _app: &TuiApp, session: &Rig
                 )
             } else {
                 Span::styled(
-                    " p:Audio │ m:Metro │ t:Tap │ [/]:BPM │ T:Tuner │ a:+Pedal │ Space:Bypass │ Drag:Move/Faders │ Tab:Inspector │ q:Quit ",
+                    " p:Audio │ m:Metro │ b:Tap │ [/]:BPM │ t:Tuner │ a:+Pedal │ Space:Bypass │ Drag:Move/Faders │ Tab:Inspector │ q:Quit ",
                     Style::default().fg(TEXT_MUTED),
                 )
             }
@@ -1446,7 +1446,7 @@ fn render_tuner_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, sessi
     app.modal_area = popup;
     frame.render_widget(Clear, popup);
 
-    let bottom_hints = " Click/Arrows: adjust │ m: Mute │ Esc/T: close ";
+    let bottom_hints = " Click/Arrows: adjust │ m: Mute │ Esc/t: close ";
     let block = Block::default()
         .title(Span::styled(
             " Chromatic Tuner ",

@@ -795,18 +795,18 @@ impl TuiApp {
     fn handle_audio_settings_key(&mut self, key: KeyEvent, session: &mut RigSession) {
         const AUDIO_ROWS: usize = 4;
         match key.code {
-            KeyCode::Esc | KeyCode::Char('s') => self.modal = ModalOverlay::None,
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Esc | KeyCode::Char('s' | 'S') => self.modal = ModalOverlay::None,
+            KeyCode::Up | KeyCode::Char('k' | 'K') => {
                 self.audio_cursor = self.audio_cursor.saturating_sub(1);
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j' | 'J') => {
                 self.audio_cursor = (self.audio_cursor + 1).min(AUDIO_ROWS - 1);
             }
-            KeyCode::Left | KeyCode::Char('h') => self.adjust_audio_setting(session, false),
-            KeyCode::Right | KeyCode::Char('l' | ' ') | KeyCode::Enter => {
+            KeyCode::Left | KeyCode::Char('h' | 'H') => self.adjust_audio_setting(session, false),
+            KeyCode::Right | KeyCode::Char('l' | 'L' | ' ') | KeyCode::Enter => {
                 self.adjust_audio_setting(session, true);
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('r' | 'R') => {
                 session.refresh_devices();
                 session.set_toast("Refreshed audio devices");
             }
@@ -817,15 +817,15 @@ impl TuiApp {
     fn handle_tuner_key(&mut self, key: KeyEvent, session: &mut RigSession) {
         const TUNER_ROWS: usize = 4;
         match key.code {
-            KeyCode::Esc | KeyCode::Char('T') => self.close_tuner_modal(session),
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Esc | KeyCode::Char('t' | 'T') => self.close_tuner_modal(session),
+            KeyCode::Up | KeyCode::Char('k' | 'K') => {
                 self.tuner_cursor = self.tuner_cursor.saturating_sub(1);
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j' | 'J') => {
                 self.tuner_cursor = (self.tuner_cursor + 1).min(TUNER_ROWS - 1);
             }
-            KeyCode::Left | KeyCode::Char('h') => self.adjust_tuner_setting(session, false),
-            KeyCode::Right | KeyCode::Char('l' | ' ') | KeyCode::Enter => {
+            KeyCode::Left | KeyCode::Char('h' | 'H') => self.adjust_tuner_setting(session, false),
+            KeyCode::Right | KeyCode::Char('l' | 'L' | ' ') | KeyCode::Enter => {
                 self.adjust_tuner_setting(session, true);
             }
             KeyCode::Char('m' | 'M') => {
@@ -941,7 +941,20 @@ impl TuiApp {
         let cols = self.grid_cols.max(1);
 
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
+            KeyCode::Char('q' | 'Q') => self.should_quit = true,
+            KeyCode::Esc => {
+                if self.dragging_from.is_some()
+                    || self.dragging_knob.is_some()
+                    || self.dragging_param.is_some()
+                {
+                    self.dragging_from = None;
+                    self.drag_hover = None;
+                    self.dragging_knob = None;
+                    self.dragging_param = None;
+                } else if self.focus == FocusPane::Inspector {
+                    self.focus = FocusPane::Grid;
+                }
+            }
             KeyCode::Tab => {
                 self.focus = match self.focus {
                     FocusPane::Grid => FocusPane::Inspector,
@@ -950,7 +963,7 @@ impl TuiApp {
                 let max = self.selected_param_count(session).saturating_sub(1);
                 self.inspector_idx = self.inspector_idx.min(max);
             }
-            KeyCode::Char('p') => {
+            KeyCode::Char('p' | 'P') => {
                 if !session.busy_audio {
                     if session.status.running {
                         session.stop_audio();
@@ -959,21 +972,21 @@ impl TuiApp {
                     }
                 }
             }
-            KeyCode::Char('o') => {
+            KeyCode::Char('o' | 'O') => {
                 if session.status.running {
                     session
                         .controller
                         .set_output_open(!session.status.output_open);
                 }
             }
-            KeyCode::Char('m') => {
+            KeyCode::Char('m' | 'M') => {
                 session.metronome.playing = !session.metronome.playing;
                 session.metronome_dirty = true;
             }
-            KeyCode::Char('t') => {
+            KeyCode::Char('b' | 'B') => {
                 session.handle_tap_tempo();
             }
-            KeyCode::Char('T') => {
+            KeyCode::Char('t' | 'T') => {
                 self.open_tuner_modal(session);
             }
             KeyCode::Char('[') => {
@@ -981,23 +994,31 @@ impl TuiApp {
                 session.metronome.bpm = (session.metronome.bpm - step).clamp(MIN_BPM, MAX_BPM);
                 session.metronome_dirty = true;
             }
+            KeyCode::Char('{') => {
+                session.metronome.bpm = (session.metronome.bpm - 5.0).clamp(MIN_BPM, MAX_BPM);
+                session.metronome_dirty = true;
+            }
             KeyCode::Char(']') => {
                 let step = if shift { 5.0 } else { 1.0 };
                 session.metronome.bpm = (session.metronome.bpm + step).clamp(MIN_BPM, MAX_BPM);
                 session.metronome_dirty = true;
             }
-            KeyCode::Char('s') => {
+            KeyCode::Char('}') => {
+                session.metronome.bpm = (session.metronome.bpm + 5.0).clamp(MIN_BPM, MAX_BPM);
+                session.metronome_dirty = true;
+            }
+            KeyCode::Char('s' | 'S') => {
                 self.modal = ModalOverlay::AudioSettings;
             }
-            KeyCode::Char('a') => {
+            KeyCode::Char('a' | 'A') => {
                 self.modal = ModalOverlay::AddPedal;
                 self.add_pedal_cursor = 0;
                 self.add_pedal_filter.clear();
             }
-            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
+            KeyCode::Char('d' | 'D') | KeyCode::Delete | KeyCode::Backspace => {
                 self.remove_selected_pedal(session);
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('r' | 'R') => {
                 self.set_slot_param_default(session, self.cursor);
             }
             KeyCode::Char(' ') => self.toggle_selected_bypass(session),
@@ -1007,67 +1028,79 @@ impl TuiApp {
                 self.zoom = ZoomLevel::Auto;
                 self.scroll_state.scroll_to_top();
             }
-            KeyCode::Left | KeyCode::Char('h') => match self.focus {
-                FocusPane::Grid => {
-                    if (shift || alt) && self.cursor > 0 {
-                        self.move_slot(session, self.cursor, self.cursor - 1);
-                    } else if self.cursor > 0 {
-                        self.cursor -= 1;
-                        self.inspector_idx = 0;
-                    }
-                }
-                FocusPane::Inspector => {
-                    self.adjust_selected_param(session, if shift { -3.0 } else { -1.0 });
-                }
-            },
-            KeyCode::Right | KeyCode::Char('l') => match self.focus {
-                FocusPane::Grid => {
-                    if (shift || alt) && self.cursor + 1 < GRID_SLOTS {
-                        self.move_slot(session, self.cursor, self.cursor + 1);
-                    } else if self.cursor + 1 < GRID_SLOTS {
-                        self.cursor += 1;
-                        self.inspector_idx = 0;
-                    }
-                }
-                FocusPane::Inspector => {
-                    self.adjust_selected_param(session, if shift { 3.0 } else { 1.0 });
-                }
-            },
-            KeyCode::Up | KeyCode::Char('k') => match self.focus {
-                FocusPane::Grid => {
-                    if self.cursor >= cols {
-                        if shift || alt {
-                            self.move_slot(session, self.cursor, self.cursor - cols);
-                        } else {
-                            self.cursor -= cols;
+            KeyCode::Left | KeyCode::Char('h' | 'H') => {
+                let coarse = shift || alt || matches!(key.code, KeyCode::Char('H'));
+                match self.focus {
+                    FocusPane::Grid => {
+                        if coarse && self.cursor > 0 {
+                            self.move_slot(session, self.cursor, self.cursor - 1);
+                        } else if self.cursor > 0 {
+                            self.cursor -= 1;
                             self.inspector_idx = 0;
                         }
-                    } else {
-                        self.scroll_state.scroll_up();
+                    }
+                    FocusPane::Inspector => {
+                        self.adjust_selected_param(session, if coarse { -3.0 } else { -1.0 });
                     }
                 }
-                FocusPane::Inspector => {
-                    self.inspector_idx = self.inspector_idx.saturating_sub(1);
-                }
-            },
-            KeyCode::Down | KeyCode::Char('j') => match self.focus {
-                FocusPane::Grid => {
-                    if self.cursor + cols < GRID_SLOTS {
-                        if shift || alt {
-                            self.move_slot(session, self.cursor, self.cursor + cols);
-                        } else {
-                            self.cursor += cols;
+            }
+            KeyCode::Right | KeyCode::Char('l' | 'L') => {
+                let coarse = shift || alt || matches!(key.code, KeyCode::Char('L'));
+                match self.focus {
+                    FocusPane::Grid => {
+                        if coarse && self.cursor + 1 < GRID_SLOTS {
+                            self.move_slot(session, self.cursor, self.cursor + 1);
+                        } else if self.cursor + 1 < GRID_SLOTS {
+                            self.cursor += 1;
                             self.inspector_idx = 0;
                         }
-                    } else {
-                        self.scroll_state.scroll_down();
+                    }
+                    FocusPane::Inspector => {
+                        self.adjust_selected_param(session, if coarse { 3.0 } else { 1.0 });
                     }
                 }
-                FocusPane::Inspector => {
-                    let max = self.selected_param_count(session).saturating_sub(1);
-                    self.inspector_idx = (self.inspector_idx + 1).min(max);
+            }
+            KeyCode::Up | KeyCode::Char('k' | 'K') => {
+                let move_block = shift || alt || matches!(key.code, KeyCode::Char('K'));
+                match self.focus {
+                    FocusPane::Grid => {
+                        if self.cursor >= cols {
+                            if move_block {
+                                self.move_slot(session, self.cursor, self.cursor - cols);
+                            } else {
+                                self.cursor -= cols;
+                                self.inspector_idx = 0;
+                            }
+                        } else {
+                            self.scroll_state.scroll_up();
+                        }
+                    }
+                    FocusPane::Inspector => {
+                        self.inspector_idx = self.inspector_idx.saturating_sub(1);
+                    }
                 }
-            },
+            }
+            KeyCode::Down | KeyCode::Char('j' | 'J') => {
+                let move_block = shift || alt || matches!(key.code, KeyCode::Char('J'));
+                match self.focus {
+                    FocusPane::Grid => {
+                        if self.cursor + cols < GRID_SLOTS {
+                            if move_block {
+                                self.move_slot(session, self.cursor, self.cursor + cols);
+                            } else {
+                                self.cursor += cols;
+                                self.inspector_idx = 0;
+                            }
+                        } else {
+                            self.scroll_state.scroll_down();
+                        }
+                    }
+                    FocusPane::Inspector => {
+                        let max = self.selected_param_count(session).saturating_sub(1);
+                        self.inspector_idx = (self.inspector_idx + 1).min(max);
+                    }
+                }
+            }
             KeyCode::Enter => {
                 if self.focus == FocusPane::Grid {
                     if self.slots[self.cursor].is_none() {
@@ -1572,5 +1605,60 @@ mod tests {
         assert!((norm_from_rect(r, 10) - 0.0).abs() < 1e-6);
         assert!((norm_from_rect(r, 15) - 0.5).abs() < 1e-6);
         assert!((norm_from_rect(r, 20) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shortcuts_are_unambiguous_and_case_insensitive() {
+        let mut session = RigSession::new();
+        let mut app = TuiApp::new(&session);
+        let initial_bpm = session.metronome.bpm;
+
+        // Lowercase 't' opens Tuner and does NOT touch BPM
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+            &mut session,
+        );
+        assert_eq!(app.modal, ModalOverlay::Tuner);
+        assert!((session.metronome.bpm - initial_bpm).abs() < 1e-6);
+
+        // 't' again closes Tuner
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+            &mut session,
+        );
+        assert_eq!(app.modal, ModalOverlay::None);
+
+        // '[' / ']' adjust BPM by 1; '{' / '}' adjust BPM by 5
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+            &mut session,
+        );
+        assert!((session.metronome.bpm - (initial_bpm + 1.0)).abs() < 1e-6);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('}'), KeyModifiers::SHIFT),
+            &mut session,
+        );
+        assert!((session.metronome.bpm - (initial_bpm + 6.0)).abs() < 1e-6);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('{'), KeyModifiers::SHIFT),
+            &mut session,
+        );
+        assert!((session.metronome.bpm - (initial_bpm + 1.0)).abs() < 1e-6);
+
+        // Esc in Inspector returns to Grid instead of quitting
+        app.focus = FocusPane::Inspector;
+        app.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut session,
+        );
+        assert_eq!(app.focus, FocusPane::Grid);
+        assert!(!app.should_quit);
+
+        // 'q' quits
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            &mut session,
+        );
+        assert!(app.should_quit);
     }
 }
