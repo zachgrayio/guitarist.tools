@@ -1,0 +1,79 @@
+[package]
+name = "rig-tui"
+version = "0.1.0"
+license = "MIT"
+description = "Standalone terminal Quad Cortex-style NAM guitar rig powered by ratatui and rig-core"
+edition = "2024"
+rust-version = "1.100.1"
+
+[dependencies]
+rig-core = { path = "../rig-core" }
+ratatui = "0.29"
+tui-scrollview = "0.5"
+crossterm = "0.28"
+crossbeam-channel = "0.5.17"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+overflow-checks = true
+
+[profile.dev.package.rig-core]
+opt-level = 3
+
+[profile.dev.package.nam-rs]
+opt-level = 3
+
+[profile.dev.package.realfft]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_lifetimes = "warn"
+unused_macro_rules = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+exit = "warn"
+get_unwrap = "warn"
+mem_forget = "warn"
+rc_mutex = "warn"
+string_slice = "warn"
+try_err = "warn"
+verbose_file_reads = "warn"
+lossy_float_literal = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+undocumented_unsafe_blocks = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+needless_pass_by_value = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+significant_drop_tightening = "allow"
+suboptimal_flops = "allow"
