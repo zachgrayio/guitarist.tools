@@ -16,10 +16,13 @@ use rig_core::rig::gate::{INPUT_GATE_MAX_DB, INPUT_GATE_MIN_DB, INPUT_GATE_OFF_D
 use rig_session::{ChainBlock, PedalPosition, Rgb, RigSession, find_pedal_def, pedal_sync_meta};
 use tui_scrollview::{ScrollView, ScrollbarVisibility};
 
+use crate::tone3000_vm::Tone3000State;
+
 use super::app::{
     CellHit, FocusPane, GridKnobHit, ModalOverlay, ParamHit, PedalCategoryFilter, TuiApp,
 };
 use super::knob::{KnobProps, MiniFaderKnob};
+use super::tone3000_tui::render_tone3000_modal;
 
 const BG_DARK: Color = Color::Rgb(11, 13, 17);
 const BG_PANEL: Color = Color::Rgb(17, 19, 25);
@@ -46,7 +49,7 @@ struct FaceplateKnob {
     accent: Color,
 }
 
-pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, session: &RigSession) {
+pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, session: &RigSession, t3k: &Tone3000State) {
     let area = frame.area();
     frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
 
@@ -83,6 +86,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, session: &RigSession) {
         ModalOverlay::Tuner => render_tuner_modal(frame, area, app, session),
         ModalOverlay::Presets => render_presets_modal(frame, area, app, session),
         ModalOverlay::Help => render_help_modal(frame, area, app),
+        ModalOverlay::Tone3000 => render_tone3000_modal(frame, area, &mut app.t3k_ui, t3k, session),
     }
 }
 
@@ -163,6 +167,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &
     let vol_lbl = format!(" {vol_pct:3.0}% ");
 
     let zoom_label = format!(" {} ", app.zoom.label());
+    let t3k_btn = " [n] T3K ";
     let add_btn = " [a]+ ";
     let audio_btn = " [s] Audio ";
     let help_btn = " [h] Help ";
@@ -193,6 +198,8 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &
         + zoom_label.chars().count()
         + 3
         + 1
+        + t3k_btn.len()
+        + 1
         + add_btn.len()
         + 1
         + audio_btn.len()
@@ -207,6 +214,8 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &
     cx += 3 + zoom_label.chars().count() as u16;
     app.hits.btn_zoom_in = Rect::new(cx, inner.y, 3, 1);
     cx += 4;
+    app.hits.btn_t3k = Rect::new(cx, inner.y, t3k_btn.len() as u16, 1);
+    cx += t3k_btn.len() as u16 + 1;
     app.hits.btn_add = Rect::new(cx, inner.y, add_btn.len() as u16, 1);
     cx += add_btn.len() as u16 + 1;
     app.hits.btn_audio = Rect::new(cx, inner.y, audio_btn.len() as u16, 1);
@@ -271,6 +280,14 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled("[+]", Style::default().fg(ACCENT_CYAN).bg(BG_TILE)),
+        Span::raw(" "),
+        Span::styled(
+            t3k_btn,
+            Style::default()
+                .fg(ACCENT_CYAN)
+                .bg(BG_TILE)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::raw(" "),
         Span::styled(
             add_btn,
@@ -1537,7 +1554,7 @@ fn render_audio_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, sessi
 }
 
 fn render_presets_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &RigSession) {
-    let popup = centered_rect(60, 11, area);
+    let popup = centered_rect(60, 12, area);
     app.modal_area = popup;
     frame.render_widget(Clear, popup);
 
@@ -1567,6 +1584,7 @@ fn render_presets_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, ses
         ("Preset File", "Save Preset JSON..."),
         ("Amp Model", "Browse .nam Capture..."),
         ("Cabinet IR", "Browse .wav / .flac IR..."),
+        ("TONE3000", "Open Cloud Library & Live Audition..."),
     ];
     for (i, (tag, label)) in items.iter().enumerate() {
         if i as u16 >= inner.height {
@@ -1639,6 +1657,7 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
             "f / Click Preset",
             "Starter rigs, Browse/Save JSON, Browse .nam / .wav",
         ),
+        ("n / Click T3K", "TONE3000 Cloud Library & Live Audition"),
         ("METRONOME & TUNER", ""),
         ("m", "Start / Stop metronome click"),
         ("b", "Tap tempo (Beat)"),

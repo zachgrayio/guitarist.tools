@@ -16,6 +16,11 @@ use rig_session::{
 };
 use tui_scrollview::ScrollViewState;
 
+use crate::tone3000::T3kFormatFilter;
+use crate::tone3000_vm::Tone3000State;
+
+use super::tone3000_tui::T3kTuiState;
+
 pub const GRID_SLOTS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +100,7 @@ pub enum ModalOverlay {
     Tuner,
     Presets,
     Help,
+    Tone3000,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +191,7 @@ pub struct HitRegions {
     pub btn_power: Rect,
     pub btn_mute: Rect,
     pub btn_preset: Rect,
+    pub btn_t3k: Rect,
     pub btn_master_vol: Rect,
     pub btn_audio: Rect,
     pub btn_zoom_out: Rect,
@@ -263,6 +270,7 @@ pub struct TuiApp {
     pub audio_cursor: usize,
     pub tuner_cursor: usize,
     pub preset_cursor: usize,
+    pub t3k_ui: T3kTuiState,
 
     pub should_quit: bool,
 }
@@ -300,6 +308,7 @@ impl TuiApp {
             audio_cursor: 0,
             tuner_cursor: 0,
             preset_cursor: 0,
+            t3k_ui: T3kTuiState::default(),
             should_quit: false,
         };
         app.sync_slots_from_session(session);
@@ -310,8 +319,9 @@ impl TuiApp {
         app
     }
 
-    pub fn tick(&mut self, session: &mut RigSession) {
+    pub fn tick(&mut self, session: &mut RigSession, t3k: &mut Tone3000State) {
         session.poll();
+        t3k.poll_and_apply(session);
         if session.revision != self.last_synced_revision {
             self.sync_slots_from_session(session);
         }
@@ -320,6 +330,14 @@ impl TuiApp {
         if self.modal == ModalOverlay::Tuner && !session.tuner_modal_open {
             self.modal = ModalOverlay::None;
         }
+    }
+
+    pub fn open_tone3000(&mut self, t3k: &mut Tone3000State, format: T3kFormatFilter) {
+        self.modal = ModalOverlay::Tone3000;
+        self.t3k_ui.typing_search = false;
+        self.t3k_ui.tone_cursor = 0;
+        self.t3k_ui.model_cursor = 0;
+        t3k.prepare_for_format(format);
     }
 
     /// Reconciles the 32-slot grid projection with `session.chain` whenever `session.revision`
@@ -744,7 +762,7 @@ impl TuiApp {
         session.sync_tuner_active();
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent, session: &mut RigSession) {
+    pub fn handle_key(&mut self, key: KeyEvent, session: &mut RigSession, t3k: &mut Tone3000State) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return;
@@ -764,7 +782,13 @@ impl TuiApp {
                 return;
             }
             ModalOverlay::Presets => {
-                self.handle_presets_key(key, session);
+                self.handle_presets_key(key, session, t3k);
+                return;
+            }
+            ModalOverlay::Tone3000 => {
+                if self.t3k_ui.handle_key(key, t3k, session) {
+                    self.modal = ModalOverlay::None;
+                }
                 return;
             }
             ModalOverlay::Help => {
@@ -782,7 +806,7 @@ impl TuiApp {
             ModalOverlay::None => {}
         }
 
-        self.handle_main_key(key, session);
+        self.handle_main_key(key, session, t3k);
     }
 
     fn handle_add_pedal_key(&mut self, key: KeyEvent, session: &mut RigSession) {
@@ -860,8 +884,13 @@ impl TuiApp {
         }
     }
 
-    fn handle_presets_key(&mut self, key: KeyEvent, session: &mut RigSession) {
-        const PRESET_ROWS: usize = 7;
+    fn handle_presets_key(
+        &mut self,
+        key: KeyEvent,
+        session: &mut RigSession,
+        t3k: &mut Tone3000State,
+    ) {
+        const PRESET_ROWS: usize = 8;
         match key.code {
             KeyCode::Esc | KeyCode::Char('f' | 'F') => self.modal = ModalOverlay::None,
             KeyCode::Up => {
@@ -872,13 +901,18 @@ impl TuiApp {
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 let idx = self.preset_cursor;
-                self.activate_preset_row(idx, session);
+                self.activate_preset_row(idx, session, t3k);
             }
             _ => {}
         }
     }
 
-    fn activate_preset_row(&mut self, idx: usize, session: &mut RigSession) {
+    fn activate_preset_row(
+        &mut self,
+        idx: usize,
+        session: &mut RigSession,
+        t3k: &mut Tone3000State,
+    ) {
         self.modal = ModalOverlay::None;
         match idx {
             0 => session.load_starter_rig(
@@ -906,6 +940,10 @@ impl TuiApp {
             4 => save_preset_json(session),
             5 => browse_nam_model(session),
             6 => browse_cab_ir(session),
+            7 => {
+                self.open_tone3000(t3k, T3kFormatFilter::Nam);
+                return;
+            }
             _ => {}
         }
         self.sync_slots_from_session(session);
@@ -1054,7 +1092,12 @@ impl TuiApp {
         clippy::too_many_lines,
         reason = "Top-level keyboard dispatch for grid, inspector, metronome, tuner, and zoom"
     )]
-    fn handle_main_key(&mut self, key: KeyEvent, session: &mut RigSession) {
+    fn handle_main_key(
+        &mut self,
+        key: KeyEvent,
+        session: &mut RigSession,
+        t3k: &mut Tone3000State,
+    ) {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let cols = self.grid_cols.max(1);
@@ -1133,6 +1176,15 @@ impl TuiApp {
             KeyCode::Char('f' | 'F') => {
                 self.modal = ModalOverlay::Presets;
                 self.preset_cursor = 0;
+            }
+            KeyCode::Char('n' | 'N') => {
+                let fmt = if matches!(self.block_at(session, self.cursor), Some(ChainBlock::CabIr))
+                {
+                    T3kFormatFilter::Ir
+                } else {
+                    T3kFormatFilter::Nam
+                };
+                self.open_tone3000(t3k, fmt);
             }
             KeyCode::Char('h' | 'H' | '?') | KeyCode::F(1) => {
                 self.modal = ModalOverlay::Help;
@@ -1252,11 +1304,22 @@ impl TuiApp {
         clippy::too_many_lines,
         reason = "Mouse hit-testing for header, metronome bar, tuner, faceplate faders, grid DnD, and inspector"
     )]
-    pub fn handle_mouse(&mut self, mouse: MouseEvent, session: &mut RigSession) {
+    pub fn handle_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        session: &mut RigSession,
+        t3k: &mut Tone3000State,
+    ) {
         let (x, y) = (mouse.column, mouse.row);
 
+        if self.modal == ModalOverlay::Tone3000 {
+            if self.t3k_ui.handle_mouse(mouse, t3k, session) {
+                self.modal = ModalOverlay::None;
+            }
+            return;
+        }
         if self.modal != ModalOverlay::None {
-            self.handle_modal_mouse(mouse, session);
+            self.handle_modal_mouse(mouse, session, t3k);
             return;
         }
 
@@ -1279,6 +1342,16 @@ impl TuiApp {
                 if rect_contains(self.hits.btn_preset, x, y) {
                     self.modal = ModalOverlay::Presets;
                     self.preset_cursor = 0;
+                    return;
+                }
+                if rect_contains(self.hits.btn_t3k, x, y) {
+                    let fmt =
+                        if matches!(self.block_at(session, self.cursor), Some(ChainBlock::CabIr)) {
+                            T3kFormatFilter::Ir
+                        } else {
+                            T3kFormatFilter::Nam
+                        };
+                    self.open_tone3000(t3k, fmt);
                     return;
                 }
                 if rect_contains(self.hits.btn_master_vol, x, y) {
@@ -1589,9 +1662,14 @@ impl TuiApp {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Handles click, right-click, and scroll across Add Pedal, Audio, and Tuner modals"
+        reason = "Handles click, right-click, and scroll across Add Pedal, Audio, Tuner, and Presets modals"
     )]
-    fn handle_modal_mouse(&mut self, mouse: MouseEvent, session: &mut RigSession) {
+    fn handle_modal_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        session: &mut RigSession,
+        t3k: &mut Tone3000State,
+    ) {
         let (x, y) = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1645,12 +1723,12 @@ impl TuiApp {
                         }
                         ModalOverlay::Presets => {
                             self.preset_cursor = idx;
-                            self.activate_preset_row(idx, session);
+                            self.activate_preset_row(idx, session, t3k);
                         }
                         ModalOverlay::Help => {
                             self.modal = ModalOverlay::None;
                         }
-                        ModalOverlay::None => {}
+                        ModalOverlay::Tone3000 | ModalOverlay::None => {}
                     }
                 }
             }
@@ -1700,7 +1778,7 @@ impl TuiApp {
                 ModalOverlay::Presets => {
                     self.preset_cursor = self.preset_cursor.saturating_sub(1);
                 }
-                ModalOverlay::Help | ModalOverlay::None => {}
+                ModalOverlay::Help | ModalOverlay::Tone3000 | ModalOverlay::None => {}
             },
             MouseEventKind::ScrollDown => match self.modal {
                 ModalOverlay::AddPedal => {
@@ -1730,9 +1808,9 @@ impl TuiApp {
                     }
                 }
                 ModalOverlay::Presets => {
-                    self.preset_cursor = (self.preset_cursor + 1).min(6);
+                    self.preset_cursor = (self.preset_cursor + 1).min(7);
                 }
-                ModalOverlay::Help | ModalOverlay::None => {}
+                ModalOverlay::Help | ModalOverlay::Tone3000 | ModalOverlay::None => {}
             },
             _ => {}
         }
@@ -1874,6 +1952,7 @@ mod tests {
     #[test]
     fn shortcuts_are_unambiguous_and_case_insensitive() {
         let mut session = RigSession::new();
+        let mut t3k = Tone3000State::new();
         let mut app = TuiApp::new(&session);
         let initial_bpm = session.metronome.bpm;
 
@@ -1881,6 +1960,7 @@ mod tests {
         app.handle_key(
             KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
             &mut session,
+            &mut t3k,
         );
         assert_eq!(app.modal, ModalOverlay::Tuner);
         assert!((session.metronome.bpm - initial_bpm).abs() < 1e-6);
@@ -1889,6 +1969,21 @@ mod tests {
         app.handle_key(
             KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
             &mut session,
+            &mut t3k,
+        );
+        assert_eq!(app.modal, ModalOverlay::None);
+
+        // 'n' opens TONE3000 browser modal
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &mut session,
+            &mut t3k,
+        );
+        assert_eq!(app.modal, ModalOverlay::Tone3000);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &mut session,
+            &mut t3k,
         );
         assert_eq!(app.modal, ModalOverlay::None);
 
@@ -1896,16 +1991,19 @@ mod tests {
         app.handle_key(
             KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
             &mut session,
+            &mut t3k,
         );
         assert!((session.metronome.bpm - (initial_bpm + 1.0)).abs() < 1e-6);
         app.handle_key(
             KeyEvent::new(KeyCode::Char('}'), KeyModifiers::SHIFT),
             &mut session,
+            &mut t3k,
         );
         assert!((session.metronome.bpm - (initial_bpm + 6.0)).abs() < 1e-6);
         app.handle_key(
             KeyEvent::new(KeyCode::Char('{'), KeyModifiers::SHIFT),
             &mut session,
+            &mut t3k,
         );
         assert!((session.metronome.bpm - (initial_bpm + 1.0)).abs() < 1e-6);
 
@@ -1914,6 +2012,7 @@ mod tests {
         app.handle_key(
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             &mut session,
+            &mut t3k,
         );
         assert_eq!(app.focus, FocusPane::Grid);
         assert!(!app.should_quit);
@@ -1922,6 +2021,7 @@ mod tests {
         app.handle_key(
             KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
             &mut session,
+            &mut t3k,
         );
         assert!(app.should_quit);
     }

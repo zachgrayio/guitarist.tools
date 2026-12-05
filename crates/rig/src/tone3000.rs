@@ -246,6 +246,15 @@ pub enum T3kFormatFilter {
 }
 
 impl T3kFormatFilter {
+    pub const ALL: [Self; 2] = [Self::Nam, Self::Ir];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nam => "NAM",
+            Self::Ir => "IR",
+        }
+    }
+
     pub const fn as_api_str(self) -> &'static str {
         match self {
             Self::Nam => "nam",
@@ -264,6 +273,14 @@ pub enum T3kGearFilter {
 }
 
 impl T3kGearFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Amp,
+        Self::AmpCab,
+        Self::Pedal,
+        Self::Outboard,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::All => "All",
@@ -294,6 +311,13 @@ pub enum T3kSort {
 }
 
 impl T3kSort {
+    pub const ALL: [Self; 4] = [
+        Self::Trending,
+        Self::BestMatch,
+        Self::MostDownloaded,
+        Self::Newest,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Trending => "Trending",
