@@ -98,7 +98,8 @@ jobs:
           workspaces: |
             ./src-tauri -> target
             ./crates/rig-core -> target
-            ./crates/rig-egui -> target
+            ./crates/rig-session -> target
+            ./crates/rig -> target
 
       - name: Install Linux Tauri & ALSA dependencies
         if: matrix.os == 'linux'
@@ -117,26 +118,29 @@ jobs:
         run: |
           cargo fmt --manifest-path src-tauri/Cargo.toml --check
           cargo fmt --manifest-path crates/rig-core/Cargo.toml --check
-          cargo fmt --manifest-path crates/rig-egui/Cargo.toml --check
+          cargo fmt --manifest-path crates/rig-session/Cargo.toml --check
+          cargo fmt --manifest-path crates/rig/Cargo.toml --check
 
       - name: Run Rust Clippy lints
         shell: bash
         run: |
           cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo clippy --manifest-path crates/rig-core/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/rig-session/Cargo.toml --all-targets -- -D warnings
 
-      - name: Run rig-egui Clippy & tests (macOS & Windows)
+      - name: Run rig Clippy & tests (macOS & Windows)
         if: matrix.os != 'linux'
         shell: bash
         run: |
-          cargo clippy --manifest-path crates/rig-egui/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path crates/rig-egui/Cargo.toml
+          cargo clippy --manifest-path crates/rig/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path crates/rig/Cargo.toml
 
       - name: Run Rust unit tests
         shell: bash
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml
           cargo test --manifest-path crates/rig-core/Cargo.toml
+          cargo test --manifest-path crates/rig-session/Cargo.toml
 
       - name: Verify release-profile Rust compilation
         shell: bash
