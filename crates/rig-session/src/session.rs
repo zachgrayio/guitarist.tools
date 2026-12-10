@@ -883,9 +883,13 @@ impl RigSession {
             pedals,
             plugins,
             model_path: self.active_model_path.clone(),
+            model_id: None,
             ir_path: self.active_ir_path.clone(),
+            ir_id: None,
             model_tone3000: self.lookup_tone3000_asset(self.active_model_path.as_deref()),
             ir_tone3000: self.lookup_tone3000_asset(self.active_ir_path.as_deref()),
+            pickup: None,
+            double_track: None,
             metronome: MetronomeConfig {
                 playing: false,
                 ..self.metronome

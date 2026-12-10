@@ -5,6 +5,7 @@ import {
   getBundledNamProfiles,
   parseNamProfileMetadata,
   type NamProfileMetadata,
+  type Tone3000AssetRef,
 } from '../domain/namBuiltins';
 
 const DB_NAME = 'guitarist_tools_nam_library';
@@ -25,6 +26,7 @@ export interface StoredIrMeta {
   character?: string;
   isBuiltIn?: boolean;
   byteLength?: number;
+  tone3000?: Tone3000AssetRef;
 }
 
 interface StoredIrRecord {
@@ -32,6 +34,7 @@ interface StoredIrRecord {
   name: string;
   byteLength: number;
   data: ArrayBuffer;
+  tone3000?: Tone3000AssetRef;
 }
 
 const bundledModelJsonCache = new Map<string, string>();
@@ -40,8 +43,14 @@ const auditionModelCache = new Map<string, { meta: NamProfileMetadata; json: str
 const auditionIrCache = new Map<string, ArrayBuffer>();
 
 /** Registers an in-memory `.nam` capture for live audition without persisting to IndexedDB. */
-export function registerAuditionNamJson(id: string, json: string, fileName: string): NamProfileMetadata {
-  const meta = parseNamProfileMetadata(json, fileName, id);
+export function registerAuditionNamJson(
+  id: string,
+  json: string,
+  fileName: string,
+  tone3000?: Tone3000AssetRef,
+): NamProfileMetadata {
+  const parsed = parseNamProfileMetadata(json, fileName, id);
+  const meta: NamProfileMetadata = tone3000 ? { ...parsed, tone3000 } : parsed;
   auditionModelCache.set(id, { meta, json });
   return meta;
 }
@@ -87,9 +96,11 @@ export async function saveNamJson(
   json: string,
   fileName: string,
   explicitId?: string,
+  tone3000?: Tone3000AssetRef,
 ): Promise<NamProfileMetadata> {
   const id = explicitId ?? makeId('nam');
-  const meta = parseNamProfileMetadata(json, fileName, id);
+  const parsed = parseNamProfileMetadata(json, fileName, id);
+  const meta: NamProfileMetadata = tone3000 ? { ...parsed, tone3000 } : parsed;
   const db = await openNamDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(STORE_MODELS, 'readwrite');
@@ -177,6 +188,7 @@ export async function saveCabinetIrBytes(
   data: ArrayBuffer,
   fileName: string,
   explicitId?: string,
+  tone3000?: Tone3000AssetRef,
 ): Promise<StoredIrMeta> {
   const id = explicitId ?? makeId('ir');
   const cleanName = fileName.replace(/\.(wav|flac|aiff?)$/i, '');
@@ -185,6 +197,7 @@ export async function saveCabinetIrBytes(
     name: cleanName,
     byteLength: data.byteLength,
     data: data.slice(0),
+    ...(tone3000 ? { tone3000 } : {}),
   };
   const db = await openNamDb();
   await new Promise<void>((resolve, reject) => {
@@ -200,6 +213,7 @@ export async function saveCabinetIrBytes(
     shortName: record.name.length > 16 ? `${record.name.slice(0, 15)}…` : record.name,
     byteLength: record.byteLength,
     isBuiltIn: false,
+    ...(record.tone3000 ? { tone3000: record.tone3000 } : {}),
   };
 }
 
@@ -233,6 +247,7 @@ export async function listCabinetIrs(): Promise<StoredIrMeta[]> {
             shortName: r.name.length > 16 ? `${r.name.slice(0, 15)}…` : r.name,
             byteLength: r.byteLength,
             isBuiltIn: false,
+            ...(r.tone3000 ? { tone3000: r.tone3000 } : {}),
           })),
         );
       };

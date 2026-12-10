@@ -71,6 +71,7 @@ export function NamAmpPanel({ board, engineStatus, onChangeBoard }: NamAmpPanelP
         enabled: true,
         activeProfileId: meta.id,
         activeProfileName: meta.name,
+        modelTone3000: null,
         cabEnabled: isFullRig ? false : nam.cabEnabled,
       });
     } catch (err) {
@@ -102,6 +103,7 @@ export function NamAmpPanel({ board, engineStatus, onChangeBoard }: NamAmpPanelP
         cabEnabled: true,
         activeIrId: saved.id,
         activeIrName: saved.name,
+        irTone3000: null,
       });
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : String(err));
@@ -205,7 +207,13 @@ export function NamAmpPanel({ board, engineStatus, onChangeBoard }: NamAmpPanelP
                 className={styles.namProfileBtn}
                 onClick={() =>
                   onChangeBoard(
-                    selectNamProfile(board, profile.id, profile.name, profile.defaultIrId),
+                    selectNamProfile(
+                      board,
+                      profile.id,
+                      profile.name,
+                      profile.defaultIrId,
+                      profile.tone3000 ?? null,
+                    ),
                   )
                 }
               >
@@ -382,7 +390,14 @@ export function NamAmpPanel({ board, engineStatus, onChangeBoard }: NamAmpPanelP
                     type="button"
                     className={`${styles.ampChip} ${active ? styles.ampChipActive : ''}`}
                     title={ir.character}
-                    onClick={() => updateNam({ cabEnabled: true, activeIrId: ir.id, activeIrName: ir.name })}
+                    onClick={() =>
+                      updateNam({
+                        cabEnabled: true,
+                        activeIrId: ir.id,
+                        activeIrName: ir.name,
+                        irTone3000: ir.tone3000 ?? null,
+                      })
+                    }
                   >
                     {ir.name}
                   </button>

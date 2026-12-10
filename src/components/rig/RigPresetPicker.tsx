@@ -20,6 +20,8 @@ export function RigPresetPicker({
   const activeValue = data.savedRigs.some((r) => r.id === data.activeRigId)
     ? (data.activeRigId ?? '')
     : '';
+  const userRigs = data.savedRigs.filter((r) => !r.isFactory);
+  const factoryRigs = data.savedRigs.filter((r) => r.isFactory);
 
   return (
     <div className={styles.rigPickerWrap}>
@@ -33,11 +35,24 @@ export function RigPresetPicker({
         }}
       >
         {!activeValue && <option value="">Custom Rig</option>}
-        {data.savedRigs.map((rig) => (
-          <option key={rig.id} value={rig.id}>
-            {rig.name}
-          </option>
-        ))}
+        {userRigs.length > 0 && (
+          <optgroup label="User Presets">
+            {userRigs.map((rig) => (
+              <option key={rig.id} value={rig.id}>
+                ★ {rig.name}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        {factoryRigs.length > 0 && (
+          <optgroup label="Factory Presets (Read-Only)">
+            {factoryRigs.map((rig) => (
+              <option key={rig.id} value={rig.id}>
+                {rig.name}
+              </option>
+            ))}
+          </optgroup>
+        )}
       </select>
       <button
         type="button"

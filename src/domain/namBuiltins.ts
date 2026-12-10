@@ -1,6 +1,17 @@
 import { NamModel } from '@opendaw/nam-wasm';
 import type { InstrumentFamily } from './modes/types';
 
+/** TONE3000 provenance metadata matching Rust `rig_session::Tone3000AssetRef` byte-for-byte. */
+export interface Tone3000AssetRef {
+  tone_id: number;
+  model_id: number;
+  tone_title: string;
+  model_name: string;
+  creator: string;
+  format: string;
+  download_url?: string | null;
+}
+
 export interface NamProfileMetadata {
   id: string;
   name: string;
@@ -20,6 +31,7 @@ export interface NamProfileMetadata {
   loudnessDb?: number;
   character?: string;
   isBuiltIn?: boolean;
+  tone3000?: Tone3000AssetRef;
 }
 
 export interface BuiltInCabinetIr {

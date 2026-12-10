@@ -258,10 +258,24 @@ export function Tone3000Modal({
       const bytes = await downloadT3kModelBytes(model.model_url);
       const isIr = isToneIr(tone);
       const displayName = `${tone.title} — ${model.name}`;
+      const assetRef = {
+        tone_id: tone.id,
+        model_id: model.id,
+        tone_title: tone.title,
+        model_name: model.name,
+        creator: tone.user?.username ?? '',
+        format: tone.format || (isIr ? 'ir' : 'nam'),
+        download_url: model.model_url || null,
+      };
 
       if (isIr) {
         if (savePermanently) {
-          const saved = await saveCabinetIrBytes(bytes, `${displayName}.wav`, tone3000SavedIrId(model.id));
+          const saved = await saveCabinetIrBytes(
+            bytes,
+            `${displayName}.wav`,
+            tone3000SavedIrId(model.id),
+            assetRef,
+          );
           await onLibraryChanged();
           onChangeBoard({
             ...board,
@@ -270,6 +284,7 @@ export function Tone3000Modal({
               cabEnabled: true,
               activeIrId: saved.id,
               activeIrName: saved.name,
+              irTone3000: assetRef,
             },
           });
           setAuditioning(null);
@@ -288,6 +303,7 @@ export function Tone3000Modal({
               cabEnabled: true,
               activeIrId: auditionId,
               activeIrName: displayName,
+              irTone3000: assetRef,
             },
           });
         }
@@ -295,7 +311,12 @@ export function Tone3000Modal({
         const json = new TextDecoder().decode(bytes);
         const fullRig = isToneFullRig(tone);
         if (savePermanently) {
-          const meta = await saveNamJson(json, `${displayName}.nam`, tone3000SavedNamId(model.id));
+          const meta = await saveNamJson(
+            json,
+            `${displayName}.nam`,
+            tone3000SavedNamId(model.id),
+            assetRef,
+          );
           await onLibraryChanged();
           onChangeBoard({
             ...board,
@@ -304,13 +325,14 @@ export function Tone3000Modal({
               enabled: true,
               activeProfileId: meta.id,
               activeProfileName: meta.name,
+              modelTone3000: assetRef,
               cabEnabled: fullRig ? false : board.nam.cabEnabled,
             },
           });
           setAuditioning(null);
         } else {
           const auditionId = `t3k-audition-nam-${model.id}`;
-          const meta = registerAuditionNamJson(auditionId, json, `${displayName}.nam`);
+          const meta = registerAuditionNamJson(auditionId, json, `${displayName}.nam`, assetRef);
           setAuditioning((prev) => ({
             modelId: model.id,
             label: displayName,
@@ -323,6 +345,7 @@ export function Tone3000Modal({
               enabled: true,
               activeProfileId: meta.id,
               activeProfileName: displayName,
+              modelTone3000: assetRef,
               cabEnabled: fullRig ? false : board.nam.cabEnabled,
             },
           });

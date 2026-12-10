@@ -750,7 +750,8 @@ pub struct Tone3000AssetRef {
     pub download_url: Option<String>,
 }
 
-/// Complete serializable rig preset for Save/Load `.json`.
+/// Complete serializable rig preset for Save/Load `.json` shared across standalone `rig`
+/// (`egui` / `ratatui`) and the Tauri/web Rig Builder.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RigPresetFile {
     pub name: String,
@@ -760,10 +761,18 @@ pub struct RigPresetFile {
     pub plugins: Vec<PluginSlot>,
     pub model_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_tone3000: Option<Tone3000AssetRef>,
     pub ir_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ir_tone3000: Option<Tone3000AssetRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pickup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub double_track: Option<bool>,
     #[serde(default)]
     pub metronome: MetronomeConfig,
 }

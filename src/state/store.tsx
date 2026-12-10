@@ -55,6 +55,7 @@ import {
 import { normalizeLocale, type LocaleCode } from '../i18n/catalog';
 import { MASTERY_STAGES } from '../data/stages';
 import { isTauriRuntime } from '../audio/nativeRhythmBridge';
+import { listDesktopUserPresets } from '../audio/rigPresetsBridge';
 import { readDesktopDocument, writeDesktopDocument } from './desktopStorage';
 import {
   createInitialPracticeData,
@@ -153,6 +154,42 @@ export function PracticeProvider({ children }: { children: ReactNode }) {
       .catch(() => {
         desktopHydratedRef.current = true;
       });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Merge user presets from the shared `%LOCALAPPDATA%/guitarist-tools/presets/` folder on Tauri
+  // so presets created in standalone `rig` (egui / TUI) appear automatically in the desktop web app.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    void listDesktopUserPresets()
+      .then((diskPresets) => {
+        if (!active || diskPresets.length === 0) return;
+        setData((prev) => {
+          const normPath = (p?: string | null) =>
+            p ? p.replace(/\\/g, '/').toLowerCase() : '';
+          const byPath = new Map(diskPresets.map((p) => [normPath(p.externalPresetPath), p]));
+          const seenPaths = new Set<string>();
+          const merged: SavedRigPreset[] = [];
+          for (const existing of prev.savedRigs) {
+            const key = normPath(existing.externalPresetPath);
+            if (key && byPath.has(key)) {
+              const fresh = byPath.get(key)!;
+              merged.push({ ...fresh, id: existing.id });
+              seenPaths.add(key);
+            } else {
+              merged.push(existing);
+            }
+          }
+          const added = diskPresets.filter((p) => !seenPaths.has(normPath(p.externalPresetPath)));
+          return added.length > 0 || merged.some((m, i) => m !== prev.savedRigs[i])
+            ? { ...prev, savedRigs: [...added, ...merged] }
+            : prev;
+        });
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -556,13 +593,20 @@ export function PracticeProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const saveRigPreset = useCallback((rig: SavedRigPreset) => {
-    const stamped: SavedRigPreset = {
-      ...rig,
-      board: clonePedalboardConfig(rig.board),
-      updatedAt: new Date().toISOString(),
-    };
     setData((prev) => {
-      const exists = prev.savedRigs.some((r) => r.id === stamped.id);
+      const existing = prev.savedRigs.find((r) => r.id === rig.id);
+      // Never overwrite factory / checked-in presets: fork into a new user preset instead.
+      const isOverwritingFactory = Boolean(existing?.isFactory || rig.isFactory);
+      const stamped: SavedRigPreset = {
+        ...rig,
+        id: isOverwritingFactory
+          ? `rig-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+          : rig.id,
+        isFactory: false,
+        board: clonePedalboardConfig(rig.board),
+        updatedAt: new Date().toISOString(),
+      };
+      const exists = !isOverwritingFactory && prev.savedRigs.some((r) => r.id === stamped.id);
       const savedRigs = exists
         ? prev.savedRigs.map((r) => (r.id === stamped.id ? stamped : r))
         : [stamped, ...prev.savedRigs];
@@ -578,7 +622,8 @@ export function PracticeProvider({ children }: { children: ReactNode }) {
   const deleteRigPreset = useCallback((rigId: string) => {
     setData((prev) => {
       const target = prev.savedRigs.find((r) => r.id === rigId);
-      if (!target) return prev;
+      // Factory presets are strictly read-only and cannot be deleted.
+      if (!target || target.isFactory) return prev;
       const targetVoicing = target.voicing ?? target.board.voicing ?? 'guitar';
       const remaining = prev.savedRigs.filter((r) => r.id !== rigId);
       const remainingSameVoicing = remaining.filter(
@@ -589,13 +634,9 @@ export function PracticeProvider({ children }: { children: ReactNode }) {
         prev.activeRigId === rigId
           ? (remainingSameVoicing[0]?.id ?? remaining[0]?.id)
           : prev.activeRigId;
-      const dismissedFactoryRigIds = target.isFactory
-        ? Array.from(new Set([...(prev.dismissedFactoryRigIds ?? []), rigId]))
-        : prev.dismissedFactoryRigIds;
       return {
         ...prev,
         savedRigs: remaining,
-        dismissedFactoryRigIds,
         activeRigId: nextActive,
         parkedWorkspaces: scrubDeletedRigFromParked(prev.parkedWorkspaces, rigId, remaining),
       };

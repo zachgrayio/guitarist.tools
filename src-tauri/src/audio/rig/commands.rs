@@ -1,8 +1,14 @@
 //! Tauri commands for the desktop live rig. Slow work (opening devices, building models and IR
 //! convolvers) runs on the blocking pool so the UI thread never waits on it.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use rig_session::{
+    RigPresetFile, delete_user_preset_in, list_user_presets, overwrite_user_preset_in,
+    save_new_user_preset_in, user_presets_dir,
+};
+use serde::Serialize;
 use tauri::State;
 
 use super::chain::RigParams;
@@ -94,4 +100,97 @@ pub fn live_rig_status(engine: State<'_, Arc<LiveRigEngine>>) -> LiveRigStatus {
 #[tauri::command]
 pub fn live_rig_list_drivers() -> Vec<LiveRigDriverOption> {
     list_live_rig_drivers()
+}
+
+/// A user-saved preset file stored inside the shared `%LOCALAPPDATA%\guitarist-tools\presets\`
+/// folder so both the Tauri web app and standalone `rig` (egui / TUI) share the same library.
+#[derive(Debug, Clone, Serialize)]
+pub struct DesktopUserPresetEntry {
+    pub path: String,
+    pub name: String,
+    pub preset: RigPresetFile,
+}
+
+#[tauri::command]
+pub async fn rig_list_user_presets() -> Result<Vec<DesktopUserPresetEntry>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut entries = Vec::new();
+        for item in list_user_presets() {
+            if let Ok(raw) = std::fs::read_to_string(&item.path)
+                && let Ok(preset) = serde_json::from_str::<RigPresetFile>(&raw)
+            {
+                entries.push(DesktopUserPresetEntry {
+                    path: item.path.to_string_lossy().into_owned(),
+                    name: item.name,
+                    preset,
+                });
+            }
+        }
+        entries
+    })
+    .await
+    .map_err(|e| format!("Failed to list user presets: {e}"))
+}
+
+#[tauri::command]
+pub async fn rig_save_new_user_preset(
+    preset: RigPresetFile,
+) -> Result<DesktopUserPresetEntry, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = user_presets_dir();
+        let saved_path = save_new_user_preset_in(&dir, &preset)?;
+        Ok(DesktopUserPresetEntry {
+            path: saved_path.to_string_lossy().into_owned(),
+            name: preset.name.clone(),
+            preset,
+        })
+    })
+    .await
+    .map_err(|e| format!("Failed to save new user preset: {e}"))?
+}
+
+/// Overwrites an existing user preset inside `user_presets_dir()`. Refuses any path outside the
+/// user presets folder so checked-in/factory presets can never be modified. Preserves VST3
+/// `plugins`, `model_path`, `ir_path`, and `metronome` from the existing file if the web UI
+/// sends an empty/omitted value.
+#[tauri::command]
+pub async fn rig_overwrite_user_preset(
+    path: String,
+    mut preset: RigPresetFile,
+) -> Result<DesktopUserPresetEntry, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = user_presets_dir();
+        let target = PathBuf::from(&path);
+        if let Ok(raw) = std::fs::read_to_string(&target)
+            && let Ok(existing) = serde_json::from_str::<RigPresetFile>(&raw)
+        {
+            if preset.plugins.is_empty() && !existing.plugins.is_empty() {
+                preset.plugins = existing.plugins;
+            }
+            if preset.model_path.is_none() {
+                preset.model_path = existing.model_path;
+            }
+            if preset.ir_path.is_none() {
+                preset.ir_path = existing.ir_path;
+            }
+        }
+        overwrite_user_preset_in(&dir, &target, &preset)?;
+        Ok(DesktopUserPresetEntry {
+            path,
+            name: preset.name.clone(),
+            preset,
+        })
+    })
+    .await
+    .map_err(|e| format!("Failed to overwrite user preset: {e}"))?
+}
+
+#[tauri::command]
+pub async fn rig_delete_user_preset(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = user_presets_dir();
+        delete_user_preset_in(&dir, &PathBuf::from(path))
+    })
+    .await
+    .map_err(|e| format!("Failed to delete user preset: {e}"))?
 }

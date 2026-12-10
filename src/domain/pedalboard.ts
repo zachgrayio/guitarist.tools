@@ -1,5 +1,7 @@
-import { findBundledCabinetIr, findBundledNamProfile } from './namBuiltins';
+import { findBundledCabinetIr, findBundledNamProfile, type Tone3000AssetRef } from './namBuiltins';
 import type { InstrumentFamily } from './modes/types';
+
+export type { Tone3000AssetRef };
 
 export type GuitarPickupId =
   | 'humbucker-bridge'
@@ -26,6 +28,10 @@ export interface NamConfig {
   activeIrName: string | null;
   /** Runs two independent L/R round-robin takes through dual-mono NAM instances for wide studio guitars. */
   doubleTrack?: boolean;
+  /** TONE3000 provenance metadata for the active `.nam` capture (encoded into saved preset JSON). */
+  modelTone3000?: Tone3000AssetRef | null;
+  /** TONE3000 provenance metadata for the active cabinet `.wav` IR (encoded into saved preset JSON). */
+  irTone3000?: Tone3000AssetRef | null;
 }
 
 export type PedalTypeId =
@@ -102,6 +108,8 @@ export interface SavedRigPreset {
   voicing?: InstrumentFamily;
   board: PedalboardConfig;
   updatedAt: string;
+  /** When backed by `%LOCALAPPDATA%/guitarist-tools/presets/*.json` on desktop, stores its file path. */
+  externalPresetPath?: string | null;
 }
 
 export const PEDAL_CATALOG: readonly PedalCatalogItem[] = [
@@ -623,7 +631,19 @@ export function clonePedalboardConfig(board: PedalboardConfig): PedalboardConfig
   return {
     pickup: board.pickup,
     ...(board.voicing ? { voicing: board.voicing } : {}),
-    nam: { ...board.nam },
+    nam: {
+      ...board.nam,
+      ...(board.nam.modelTone3000 !== undefined
+        ? {
+            modelTone3000: board.nam.modelTone3000 ? { ...board.nam.modelTone3000 } : null,
+          }
+        : {}),
+      ...(board.nam.irTone3000 !== undefined
+        ? {
+            irTone3000: board.nam.irTone3000 ? { ...board.nam.irTone3000 } : null,
+          }
+        : {}),
+    },
     pedals: board.pedals.map((p) => ({
       ...p,
       params: { ...p.params },
@@ -764,6 +784,7 @@ export function selectNamProfile(
   profileId: string,
   profileName: string,
   suggestedIrId?: string,
+  modelTone3000?: Tone3000AssetRef | null,
 ): PedalboardConfig {
   const ir = suggestedIrId ? findBundledCabinetIr(suggestedIrId) : undefined;
   return {
@@ -773,11 +794,13 @@ export function selectNamProfile(
       enabled: true,
       activeProfileId: profileId,
       activeProfileName: profileName,
+      modelTone3000: modelTone3000 ?? null,
       ...(ir
         ? {
             cabEnabled: true,
             activeIrId: ir.id,
             activeIrName: ir.name,
+            irTone3000: null,
           }
         : {}),
     },

@@ -336,6 +336,7 @@ mod tests {
             pedals: Vec::new(),
             plugins: Vec::new(),
             model_path: None,
+            model_id: None,
             model_tone3000: Some(Tone3000AssetRef {
                 tone_id: 99,
                 model_id: 420,
@@ -346,7 +347,10 @@ mod tests {
                 download_url: None,
             }),
             ir_path: None,
+            ir_id: None,
             ir_tone3000: None,
+            pickup: None,
+            double_track: None,
             metronome: MetronomeConfig::default(),
         };
 
