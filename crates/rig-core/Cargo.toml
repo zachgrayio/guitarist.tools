@@ -6,6 +6,12 @@ description = "Standalone pure-Rust low-latency NAM guitar rig DSP engine (ASIO 
 edition = "2024"
 rust-version = "1.100.1"
 
+[features]
+default = []
+# Opt-in external VST3 (Windows/macOS/Linux) and AudioUnit (macOS/iOS) plugin hosting via rack.
+# Requires CMake + C++20 compiler at build time for VST3 SDK; disabled by default for CI.
+plugins = ["dep:rack"]
+
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 cpal = "0.18"
@@ -13,6 +19,7 @@ crossbeam-channel = "0.5.17"
 nam-rs = "0.5"
 realfft = "3.5"
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "flac"] }
+rack = { git = "https://github.com/zachgrayio/rack.git", rev = "409407807d1ed5c325874f8344dd27f970ec92e3", optional = true }
 
 [dev-dependencies]
 serde_json = "1.0.154"

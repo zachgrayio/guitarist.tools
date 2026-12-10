@@ -2837,6 +2837,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "rack"
+version = "0.4.8"
+source = "git+https://github.com/zachgrayio/rack.git?rev=409407807d1ed5c325874f8344dd27f970ec92e3#409407807d1ed5c325874f8344dd27f970ec92e3"
+dependencies = [
+ "cc",
+ "smallvec",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "rand"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3033,6 +3043,7 @@ dependencies = [
  "cpal",
  "crossbeam-channel",
  "nam-rs",
+ "rack",
  "realfft",
  "serde",
  "symphonia",
@@ -3044,6 +3055,7 @@ name = "rig-session"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "dirs",
  "rig-core",
  "serde",
  "serde_json",

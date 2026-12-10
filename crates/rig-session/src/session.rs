@@ -15,9 +15,11 @@ use rig_core::rig::engine::{
     LiveRigDriverOption, LiveRigStartConfig, LiveRigStatus, list_live_rig_drivers,
 };
 use rig_core::rig::gate::{INPUT_GATE_MIN_DB, INPUT_GATE_OFF_DB};
+use rig_core::rig::plugin_host::ExternalPluginDescriptor;
 
+use crate::cache::{RigSettingsCache, unix_epoch_secs};
 use crate::catalog::{
-    DiscoveredAsset, PedalPosition, PedalSlot, RigPresetFile, discover_bundled_assets,
+    DiscoveredAsset, PedalPosition, PedalSlot, PluginSlot, RigPresetFile, discover_bundled_assets,
     find_asset_by_stem, pedal_sync_meta,
 };
 use crate::worker::{RigController, WorkerEvent};
@@ -34,6 +36,7 @@ pub enum ChainBlock {
     NamAmp,
     CabIr,
     Pedal(PedalSlot),
+    Plugin(PluginSlot),
 }
 
 impl ChainBlock {
@@ -43,6 +46,7 @@ impl ChainBlock {
             Self::NamAmp => AMP_NODE_ID,
             Self::CabIr => CAB_NODE_ID,
             Self::Pedal(p) => p.id,
+            Self::Plugin(p) => p.id,
         }
     }
 }
@@ -111,6 +115,12 @@ pub struct RigSession {
     pub tuner_pre_mute_output_open: bool,
     pub tuner_smoothed_cents: f32,
     pub tuner_held_pitch: Option<(NativePitchEvent, Instant)>,
+
+    // External VST3 / AU plugin browser
+    pub installed_plugins: Vec<ExternalPluginDescriptor>,
+    pub scanning_plugins: bool,
+    pub plugins_scanned_once: bool,
+    pub plugins_cached_epoch_secs: Option<u64>,
 }
 
 impl Default for RigSession {
@@ -165,6 +175,24 @@ impl RigSession {
         controller.set_metronome(metronome);
         controller.set_tuner_active(true);
 
+        let cache = RigSettingsCache::load_default();
+        let has_cached_plugins =
+            !cache.installed_plugins.is_empty() || cache.plugins_scanned_epoch_secs.is_some();
+        let selected_driver = cache
+            .selected_driver
+            .filter(|d| d == "auto" || drivers.iter().any(|opt| &opt.id == d))
+            .unwrap_or_else(|| "auto".to_string());
+        let selected_input_device = cache
+            .selected_input_device
+            .filter(|d| input_devices.contains(d));
+        let selected_output_device = cache
+            .selected_output_device
+            .filter(|d| output_devices.contains(d));
+        let buffer_frames = cache
+            .buffer_frames
+            .filter(|b| BUFFER_SIZES.contains(b))
+            .unwrap_or(64);
+
         let mut session = Self {
             controller,
             params,
@@ -174,14 +202,14 @@ impl RigSession {
             preset_name: "5153 Modern High-Gain".to_string(),
             revision: 1,
             drivers,
-            selected_driver: "auto".to_string(),
+            selected_driver,
             input_devices,
             output_devices,
-            selected_input_device: None,
-            selected_output_device: None,
-            buffer_frames: 64,
-            input_channel: 0,
-            output_pair: 0,
+            selected_input_device,
+            selected_output_device,
+            buffer_frames,
+            input_channel: cache.input_channel.unwrap_or(0),
+            output_pair: cache.output_pair.unwrap_or(0),
             bundled_models,
             bundled_irs,
             active_model_path: default_model,
@@ -206,6 +234,10 @@ impl RigSession {
             tuner_pre_mute_output_open: false,
             tuner_smoothed_cents: 0.0,
             tuner_held_pitch: None,
+            installed_plugins: cache.installed_plugins,
+            scanning_plugins: false,
+            plugins_scanned_once: has_cached_plugins,
+            plugins_cached_epoch_secs: cache.plugins_scanned_epoch_secs,
         };
         session.sync_pedals_to_engine();
         session.pedals_dirty = false;
@@ -253,7 +285,7 @@ impl RigSession {
             .unwrap_or_else(|| "Safety LP".to_string())
     }
 
-    /// Recomputes each pedal's Pre/Post position from its index relative to `NamAmp`, then syncs.
+    /// Recomputes each pedal/plugin's Pre/Post position relative to `NamAmp`, then syncs.
     pub fn sync_pedals_to_engine(&mut self) {
         let amp_idx = self
             .chain
@@ -263,21 +295,47 @@ impl RigSession {
 
         let mut specs = Vec::new();
         for (idx, block) in self.chain.iter_mut().enumerate() {
-            if let ChainBlock::Pedal(slot) = block {
-                slot.position = if idx < amp_idx {
-                    PedalPosition::Pre
-                } else {
-                    PedalPosition::Post
-                };
-                if slot.enabled {
-                    specs.push(slot.to_engine_spec());
+            let pos = if idx < amp_idx {
+                PedalPosition::Pre
+            } else {
+                PedalPosition::Post
+            };
+            match block {
+                ChainBlock::Pedal(slot) => {
+                    slot.position = pos;
+                    if slot.enabled {
+                        specs.push(slot.to_engine_spec());
+                    }
                 }
+                ChainBlock::Plugin(slot) => {
+                    slot.position = pos;
+                    if slot.enabled {
+                        specs.push(slot.to_engine_spec());
+                    }
+                }
+                ChainBlock::Gate | ChainBlock::NamAmp | ChainBlock::CabIr => {}
             }
         }
         self.controller.set_pedals(specs);
     }
 
+    pub fn save_settings_cache(&self) {
+        let cache = RigSettingsCache {
+            version: 1,
+            plugins_scanned_epoch_secs: self.plugins_cached_epoch_secs,
+            installed_plugins: self.installed_plugins.clone(),
+            selected_driver: Some(self.selected_driver.clone()),
+            selected_input_device: self.selected_input_device.clone(),
+            selected_output_device: self.selected_output_device.clone(),
+            buffer_frames: Some(self.buffer_frames),
+            input_channel: Some(self.input_channel),
+            output_pair: Some(self.output_pair),
+        };
+        let _ = cache.save_default();
+    }
+
     pub fn start_audio(&mut self) {
+        self.save_settings_cache();
         self.busy_audio = true;
         self.last_error = None;
         let driver = if self.selected_driver == "auto" {
@@ -300,46 +358,97 @@ impl RigSession {
         self.controller.stop();
     }
 
+    fn handle_worker_event(&mut self, ev: WorkerEvent) {
+        match ev {
+            WorkerEvent::Started(Ok(st)) => {
+                self.busy_audio = false;
+                if !st.driver_id.is_empty() {
+                    self.selected_driver.clone_from(&st.driver_id);
+                }
+                self.status = *st;
+                self.last_error = None;
+                self.set_toast("Live rig audio started");
+            }
+            WorkerEvent::Started(Err(err)) => {
+                self.busy_audio = false;
+                self.last_error = Some(err);
+            }
+            WorkerEvent::Stopped => {
+                self.busy_audio = false;
+                self.status = LiveRigStatus::default();
+                self.set_toast("Live rig stopped");
+            }
+            WorkerEvent::ModelLoaded { path, result } => match result {
+                Ok(()) => {
+                    self.active_model_path = path;
+                    self.last_error = None;
+                    self.bump_revision();
+                }
+                Err(err) => self.last_error = Some(err),
+            },
+            WorkerEvent::IrLoaded { path, result } => match result {
+                Ok(()) => {
+                    self.active_ir_path = path;
+                    self.last_error = None;
+                    self.bump_revision();
+                }
+                Err(err) => self.last_error = Some(err),
+            },
+            WorkerEvent::PedalsUpdated(Err(err)) => self.last_error = Some(err),
+            WorkerEvent::PedalsUpdated(Ok(())) => {}
+            WorkerEvent::PluginsScanned(res) => {
+                self.scanning_plugins = false;
+                self.plugins_scanned_once = true;
+                match res {
+                    Ok(list) => {
+                        let count = list.len();
+                        self.installed_plugins = list;
+                        self.plugins_cached_epoch_secs = Some(unix_epoch_secs());
+                        self.save_settings_cache();
+                        self.set_toast(format!("Cached {count} installed plugins"));
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                self.bump_revision();
+            }
+            WorkerEvent::PluginLoaded { slot_id, result } => {
+                match result {
+                    Ok(meta) => {
+                        if let Some(ChainBlock::Plugin(slot)) =
+                            self.chain.iter_mut().find(|b| b.id() == slot_id)
+                        {
+                            slot.loading = false;
+                            slot.load_error = None;
+                            slot.input_channels = meta.input_channels;
+                            slot.output_channels = meta.output_channels;
+                            slot.params = meta.params;
+                            slot.presets = meta.presets;
+                            let label = slot.name.clone();
+                            let pcount = slot.params.len();
+                            self.set_toast(format!("Loaded {label} ({pcount} params)"));
+                        }
+                        self.pedals_dirty = true;
+                    }
+                    Err(err) => {
+                        if let Some(ChainBlock::Plugin(slot)) =
+                            self.chain.iter_mut().find(|b| b.id() == slot_id)
+                        {
+                            slot.loading = false;
+                            slot.load_error = Some(err.clone());
+                        }
+                        self.last_error = Some(err);
+                    }
+                }
+                self.bump_revision();
+            }
+        }
+    }
+
     pub fn poll(&mut self) {
         for ev in self.controller.drain_events() {
-            match ev {
-                WorkerEvent::Started(Ok(st)) => {
-                    self.busy_audio = false;
-                    if !st.driver_id.is_empty() {
-                        self.selected_driver.clone_from(&st.driver_id);
-                    }
-                    self.status = *st;
-                    self.last_error = None;
-                    self.set_toast("Live rig audio started");
-                }
-                WorkerEvent::Started(Err(err)) => {
-                    self.busy_audio = false;
-                    self.last_error = Some(err);
-                }
-                WorkerEvent::Stopped => {
-                    self.busy_audio = false;
-                    self.status = LiveRigStatus::default();
-                    self.set_toast("Live rig stopped");
-                }
-                WorkerEvent::ModelLoaded { path, result } => match result {
-                    Ok(()) => {
-                        self.active_model_path = path;
-                        self.last_error = None;
-                        self.bump_revision();
-                    }
-                    Err(err) => self.last_error = Some(err),
-                },
-                WorkerEvent::IrLoaded { path, result } => match result {
-                    Ok(()) => {
-                        self.active_ir_path = path;
-                        self.last_error = None;
-                        self.bump_revision();
-                    }
-                    Err(err) => self.last_error = Some(err),
-                },
-                WorkerEvent::PedalsUpdated(Err(err)) => self.last_error = Some(err),
-                WorkerEvent::PedalsUpdated(Ok(())) => {}
-            }
+            self.handle_worker_event(ev);
         }
 
         let was_running = self.status.running;
@@ -408,14 +517,17 @@ impl RigSession {
                 self.params.cab_enabled = !self.params.cab_enabled;
                 self.params_dirty = true;
             }
-            pedal_id => {
-                if let Some(ChainBlock::Pedal(p)) =
-                    self.chain.iter_mut().find(|b| b.id() == pedal_id)
-                {
+            slot_id => match self.chain.iter_mut().find(|b| b.id() == slot_id) {
+                Some(ChainBlock::Pedal(p)) => {
                     p.enabled = !p.enabled;
                     self.pedals_dirty = true;
                 }
-            }
+                Some(ChainBlock::Plugin(p)) => {
+                    p.enabled = !p.enabled;
+                    self.pedals_dirty = true;
+                }
+                _ => {}
+            },
         }
         self.bump_revision();
     }
@@ -478,13 +590,109 @@ impl RigSession {
         id
     }
 
-    pub fn remove_pedal(&mut self, id: u64) {
-        if let Some(pos) = self
+    pub fn scan_installed_plugins(&mut self) {
+        if self.scanning_plugins {
+            return;
+        }
+        self.scanning_plugins = true;
+        self.controller.scan_plugins();
+        self.bump_revision();
+    }
+
+    pub fn add_plugin_at(&mut self, desc: &ExternalPluginDescriptor, insert_index: usize) -> u64 {
+        let id = self.next_pedal_id;
+        self.next_pedal_id += 1;
+        let idx = insert_index.clamp(1, self.chain.len());
+        let amp_idx = self
             .chain
             .iter()
-            .position(|b| matches!(b, ChainBlock::Pedal(p) if p.id == id))
-        {
-            self.chain.remove(pos);
+            .position(|b| matches!(b, ChainBlock::NamAmp))
+            .unwrap_or(self.chain.len());
+        let pos = if idx <= amp_idx {
+            PedalPosition::Pre
+        } else {
+            PedalPosition::Post
+        };
+        let slot = PluginSlot::from_descriptor(id, desc, pos);
+        let spec = slot.to_external_spec();
+        self.chain.insert(idx, ChainBlock::Plugin(slot));
+        self.selected_id = id;
+        self.controller.load_plugin(spec);
+        self.pedals_dirty = true;
+        self.set_toast(format!("Loading {}...", desc.name));
+        self.bump_revision();
+        id
+    }
+
+    pub fn set_plugin_param(&mut self, slot_id: u64, param_index: usize, value: f32) {
+        let clamped = value.clamp(0.0, 1.0);
+        if let Some(ChainBlock::Plugin(slot)) = self.chain.iter_mut().find(|b| b.id() == slot_id) {
+            if let Some(p) = slot.params.iter_mut().find(|p| p.index == param_index) {
+                p.value = clamped;
+            }
+            if let Some(saved) = slot
+                .saved_params
+                .iter_mut()
+                .find(|(idx, _)| *idx == param_index)
+            {
+                saved.1 = clamped;
+            } else {
+                slot.saved_params.push((param_index, clamped));
+            }
+            self.controller
+                .set_plugin_param(slot_id, param_index, clamped);
+            self.bump_revision();
+        }
+    }
+
+    pub fn load_plugin_preset(&mut self, slot_id: u64, preset_number: i32) {
+        if let Some(ChainBlock::Plugin(slot)) = self.chain.iter_mut().find(|b| b.id() == slot_id) {
+            slot.preset_number = Some(preset_number);
+            slot.saved_params.clear();
+            let preset_name = slot
+                .presets
+                .iter()
+                .find(|p| p.preset_number == preset_number)
+                .map(|p| p.name.clone());
+            self.controller.load_plugin_preset(slot_id, preset_number);
+            if let Some(name) = preset_name {
+                self.set_toast(format!("Loaded preset: {name}"));
+            }
+            self.bump_revision();
+        }
+    }
+
+    pub fn open_plugin_ui(&mut self, slot_id: u64) {
+        match self.controller.open_plugin_ui(slot_id) {
+            Ok(()) => {
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.last_error = Some(err);
+            }
+        }
+        self.bump_revision();
+    }
+
+    pub fn close_plugin_ui(&mut self, slot_id: u64) {
+        self.controller.close_plugin_ui(slot_id);
+        self.bump_revision();
+    }
+
+    #[must_use]
+    pub fn is_plugin_ui_open(&self, slot_id: u64) -> bool {
+        self.controller.is_plugin_ui_open(slot_id)
+    }
+
+    pub fn remove_pedal(&mut self, id: u64) {
+        if let Some(pos) = self.chain.iter().position(|b| {
+            matches!(b, ChainBlock::Pedal(p) if p.id == id)
+                || matches!(b, ChainBlock::Plugin(p) if p.id == id)
+        }) {
+            let removed = self.chain.remove(pos);
+            if let ChainBlock::Plugin(p) = removed {
+                self.controller.remove_plugin(p.id);
+            }
             if self.selected_id == id {
                 self.selected_id = AMP_NODE_ID;
             }
@@ -546,6 +754,11 @@ impl RigSession {
         if let Some(ir) = find_asset_by_stem(&self.bundled_irs, ir_stem) {
             self.controller.load_ir(Some(ir));
         }
+        for b in &self.chain {
+            if let ChainBlock::Plugin(p) = b {
+                self.controller.remove_plugin(p.id);
+            }
+        }
         self.chain.clear();
         self.chain.push(ChainBlock::Gate);
         for &k in pre {
@@ -582,10 +795,19 @@ impl RigSession {
                 _ => None,
             })
             .collect();
+        let plugins: Vec<PluginSlot> = self
+            .chain
+            .iter()
+            .filter_map(|b| match b {
+                ChainBlock::Plugin(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
         RigPresetFile {
             name,
             params: self.params,
             pedals,
+            plugins,
             model_path: self.active_model_path.clone(),
             ir_path: self.active_ir_path.clone(),
             metronome: MetronomeConfig {
@@ -598,6 +820,11 @@ impl RigSession {
     pub fn apply_preset(&mut self, preset: RigPresetFile) {
         self.preset_name.clone_from(&preset.name);
         self.params = preset.params;
+        for b in &self.chain {
+            if let ChainBlock::Plugin(p) = b {
+                self.controller.remove_plugin(p.id);
+            }
+        }
         self.chain.clear();
         self.chain.push(ChainBlock::Gate);
         for p in preset
@@ -607,6 +834,16 @@ impl RigSession {
         {
             self.chain.push(ChainBlock::Pedal(p.clone()));
         }
+        for p in preset
+            .plugins
+            .iter()
+            .filter(|p| p.position == PedalPosition::Pre)
+        {
+            let mut slot = p.clone();
+            slot.loading = true;
+            self.controller.load_plugin(slot.to_external_spec());
+            self.chain.push(ChainBlock::Plugin(slot));
+        }
         self.chain.push(ChainBlock::NamAmp);
         self.chain.push(ChainBlock::CabIr);
         for p in preset
@@ -615,6 +852,16 @@ impl RigSession {
             .filter(|p| p.position == PedalPosition::Post)
         {
             self.chain.push(ChainBlock::Pedal(p.clone()));
+        }
+        for p in preset
+            .plugins
+            .iter()
+            .filter(|p| p.position == PedalPosition::Post)
+        {
+            let mut slot = p.clone();
+            slot.loading = true;
+            self.controller.load_plugin(slot.to_external_spec());
+            self.chain.push(ChainBlock::Plugin(slot));
         }
         self.next_pedal_id = self
             .chain

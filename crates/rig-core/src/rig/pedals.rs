@@ -14,8 +14,9 @@ use super::compressor::{Compressor, CompressorSettings};
 use super::convolver::{Convolver, IrPartitions, web_audio_normalization_scale};
 use super::filters::{Biquad, BiquadKind};
 use super::modulation::{Chorus, DelayLine, FeedbackDelay, Phaser, TempoContext, Tremolo};
+use super::plugin_host::HostedPlugin;
 use super::shaper::{WaveShaper, clipping_curve};
-use crate::metronome::NoteDuration;
+use crate::metronome::{MetronomeConfig, NoteDuration};
 
 /// Instrument voicing for amp/cab polish and drive pedal pre-filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -133,7 +134,10 @@ impl ReverbChannel {
 }
 
 pub enum Pedal {
-    Comp { comp: Compressor, out_gain: f32 },
+    Comp {
+        comp: Compressor,
+        out_gain: f32,
+    },
     Drive(Drive),
     Klon(Klon),
     Eq([Biquad; 3]),
@@ -142,6 +146,8 @@ pub enum Pedal {
     Phaser(Phaser),
     Tremolo(Tremolo),
     Reverb(ReverbChannel),
+    /// Reference to a hosted external VST3/AU plugin owned by `RigChain` (processed block-wise).
+    ExternalPlugin(u64),
 }
 
 impl Pedal {
@@ -162,6 +168,7 @@ impl Pedal {
             Self::Phaser(p) => p.process(x, tempo),
             Self::Tremolo(t) => t.process(x, tempo),
             Self::Reverb(r) => r.process(x),
+            Self::ExternalPlugin(_) => x,
         }
     }
 }
@@ -217,6 +224,7 @@ pub fn reverb_impulse(sample_rate: f64, decay_sec: f64, tone01: f64) -> [Vec<f32
 enum Stage {
     Mono(Box<dyn Fn() -> Pedal + Send>),
     Reverb(ReverbIr),
+    ExternalPlugin(u64),
 }
 
 fn drive_shaper(drive: f64, asym: f64, hard: bool, oversample: u8) -> WaveShaper {
@@ -443,18 +451,25 @@ fn prepare(spec: &PedalSpec, sr: f64) -> Option<Stage> {
                 wet: (mix * 0.9) as f32,
             }))
         }
+        "plugin" => {
+            let slot_id = spec.raw("slotId", 0.0).round().max(0.0) as u64;
+            (slot_id > 0).then_some(Stage::ExternalPlugin(slot_id))
+        }
         _ => None,
     }
+}
+
+enum PostNode {
+    Mono(Box<Pedal>),
+    Stereo(Box<Pedal>, Box<Pedal>),
+    Reverb(Box<ReverbChannel>, Box<ReverbChannel>),
+    ExternalPlugin(u64),
 }
 
 /// The pedals around the amp, built off the audio thread and swapped in whole.
 pub struct PedalChain {
     pre: Vec<Pedal>,
-    post_mono: Vec<Pedal>,
-    /// Set once a post-amp reverb splits the signal: (left reverb, right reverb).
-    split: Option<(ReverbChannel, ReverbChannel)>,
-    post_left: Vec<Pedal>,
-    post_right: Vec<Pedal>,
+    post: Vec<PostNode>,
     /// Types the native rig doesn't know (from a newer UI); they're skipped.
     pub unknown: Vec<String>,
 }
@@ -463,10 +478,7 @@ impl PedalChain {
     pub const fn empty() -> Self {
         Self {
             pre: Vec::new(),
-            post_mono: Vec::new(),
-            split: None,
-            post_left: Vec::new(),
-            post_right: Vec::new(),
+            post: Vec::new(),
             unknown: Vec::new(),
         }
     }
@@ -474,6 +486,7 @@ impl PedalChain {
     /// Builds the chain for `specs` (enabled pedals in order). Allocates: off the audio thread.
     pub fn build(specs: &[PedalSpec], sample_rate: f64) -> Self {
         let mut chain = Self::empty();
+        let mut post_is_stereo = false;
         for spec in specs {
             let Some(stage) = prepare(spec, sample_rate) else {
                 chain.unknown.push(spec.kind.clone());
@@ -482,21 +495,26 @@ impl PedalChain {
             match (spec.is_pre(), stage) {
                 (true, Stage::Mono(make)) => chain.pre.push(make()),
                 (true, Stage::Reverb(ir)) => chain.pre.push(Pedal::Reverb(ir.channel(false))),
+                (true, Stage::ExternalPlugin(id)) => chain.pre.push(Pedal::ExternalPlugin(id)),
                 (false, Stage::Mono(make)) => {
-                    if chain.split.is_some() {
-                        chain.post_left.push(make());
-                        chain.post_right.push(make());
+                    if post_is_stereo {
+                        chain
+                            .post
+                            .push(PostNode::Stereo(Box::new(make()), Box::new(make())));
                     } else {
-                        chain.post_mono.push(make());
+                        chain.post.push(PostNode::Mono(Box::new(make())));
                     }
                 }
                 (false, Stage::Reverb(ir)) => {
-                    if chain.split.is_some() {
-                        chain.post_left.push(Pedal::Reverb(ir.channel(false)));
-                        chain.post_right.push(Pedal::Reverb(ir.channel(true)));
-                    } else {
-                        chain.split = Some((ir.channel(false), ir.channel(true)));
-                    }
+                    post_is_stereo = true;
+                    chain.post.push(PostNode::Reverb(
+                        Box::new(ir.channel(false)),
+                        Box::new(ir.channel(true)),
+                    ));
+                }
+                (false, Stage::ExternalPlugin(id)) => {
+                    post_is_stereo = true;
+                    chain.post.push(PostNode::ExternalPlugin(id));
                 }
             }
         }
@@ -508,26 +526,129 @@ impl PedalChain {
         self.pre.iter_mut().fold(x, |y, p| p.process(y, tempo))
     }
 
-    /// Post-amp pedals: mono in, stereo out.
+    /// Block-wise pre-amp processing supporting both built-in pedals and hosted VST3/AU plugins.
+    pub fn process_pre_block(
+        &mut self,
+        io: &mut [f32],
+        start_q: f64,
+        q_step: f64,
+        met_cfg: MetronomeConfig,
+        plugins: &mut [Box<HostedPlugin>],
+    ) {
+        for pedal in &mut self.pre {
+            if let Pedal::ExternalPlugin(slot_id) = pedal {
+                if let Some(host) = plugins.iter_mut().find(|p| p.slot_id() == *slot_id) {
+                    host.process_mono(io);
+                }
+            } else {
+                for (i, s) in io.iter_mut().enumerate() {
+                    let tempo = TempoContext {
+                        bpm: met_cfg.bpm,
+                        time_sig: met_cfg.time_sig,
+                        quarter_pos: start_q + (i as f64) * q_step,
+                    };
+                    *s = pedal.process(*s, tempo);
+                }
+            }
+        }
+    }
+
+    /// Post-amp pedals: mono in, stereo out (single-sample helper for unit tests).
     #[inline]
     pub fn process_post(&mut self, x: f32, tempo: TempoContext) -> (f32, f32) {
-        let y = self
-            .post_mono
-            .iter_mut()
-            .fold(x, |y, p| p.process(y, tempo));
-        match self.split.as_mut() {
-            None => (y, y),
-            Some((rl, rr)) => {
-                let l = self
-                    .post_left
-                    .iter_mut()
-                    .fold(rl.process(y), |s, p| p.process(s, tempo));
-                let r = self
-                    .post_right
-                    .iter_mut()
-                    .fold(rr.process(y), |s, p| p.process(s, tempo));
-                (l, r)
+        let mut l = x;
+        let mut r = x;
+        let mut split = false;
+        for node in &mut self.post {
+            match node {
+                PostNode::Mono(p) => {
+                    l = p.process(l, tempo);
+                    r = l;
+                }
+                PostNode::Stereo(pl, pr) => {
+                    l = pl.process(l, tempo);
+                    r = pr.process(r, tempo);
+                }
+                PostNode::Reverb(rl, rr) => {
+                    if !split {
+                        r = l;
+                        split = true;
+                    }
+                    l = rl.process(l);
+                    r = rr.process(r);
+                }
+                PostNode::ExternalPlugin(_) => {
+                    split = true;
+                }
             }
+        }
+        (l, r)
+    }
+
+    /// Block-wise post-amp processing: reads mono input from `left`, writes stereo to `(left, right)`.
+    pub fn process_post_block(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        start_q: f64,
+        q_step: f64,
+        met_cfg: MetronomeConfig,
+        plugins: &mut [Box<HostedPlugin>],
+    ) {
+        let n = left.len().min(right.len());
+        let left = &mut left[..n];
+        let right = &mut right[..n];
+        let mut split = false;
+        for node in &mut self.post {
+            match node {
+                PostNode::Mono(p) => {
+                    for (i, s) in left.iter_mut().enumerate() {
+                        let tempo = TempoContext {
+                            bpm: met_cfg.bpm,
+                            time_sig: met_cfg.time_sig,
+                            quarter_pos: start_q + (i as f64) * q_step,
+                        };
+                        *s = p.process(*s, tempo);
+                    }
+                }
+                PostNode::Stereo(pl, pr) => {
+                    if !split {
+                        right.copy_from_slice(left);
+                        split = true;
+                    }
+                    for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+                        let tempo = TempoContext {
+                            bpm: met_cfg.bpm,
+                            time_sig: met_cfg.time_sig,
+                            quarter_pos: start_q + (i as f64) * q_step,
+                        };
+                        *l = pl.process(*l, tempo);
+                        *r = pr.process(*r, tempo);
+                    }
+                }
+                PostNode::Reverb(rl, rr) => {
+                    if !split {
+                        right.copy_from_slice(left);
+                        split = true;
+                    }
+                    for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                        *l = rl.process(*l);
+                        *r = rr.process(*r);
+                    }
+                }
+                PostNode::ExternalPlugin(slot_id) => {
+                    if !split {
+                        right.copy_from_slice(left);
+                        split = true;
+                    }
+                    if let Some(host) = plugins.iter_mut().find(|p| p.slot_id() == *slot_id) {
+                        host.process_stereo(left, right);
+                    }
+                }
+            }
+        }
+        if !split {
+            right.copy_from_slice(left);
         }
     }
 }
@@ -680,7 +801,7 @@ mod tests {
     fn pre_reverb_stays_mono() {
         let chain = PedalChain::build(&[spec("reverb", "pre")], SR);
         assert_eq!(chain.pre.len(), 1);
-        assert!(chain.split.is_none());
+        assert!(chain.post.is_empty());
     }
 
     #[test]

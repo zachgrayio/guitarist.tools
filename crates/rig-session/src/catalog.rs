@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use rig_core::metronome::{MetronomeConfig, NoteDuration};
 use rig_core::rig::chain::RigParams;
 use rig_core::rig::pedals::{PedalSpec, RigVoicing};
+use rig_core::rig::plugin_host::{
+    ExternalPluginDescriptor, ExternalPluginFormat, ExternalPluginParamInfo,
+    ExternalPluginPresetInfo, ExternalPluginSpec,
+};
 use serde::{Deserialize, Serialize};
 
 /// UI-agnostic 8-bit RGB color tuple converted by `egui` (`Color32`) or `ratatui` (`Color::Rgb`).
@@ -634,12 +638,95 @@ impl PedalSlot {
     }
 }
 
+/// An external VST3/AU plugin slot hosted in any cell on the user's signal grid.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSlot {
+    pub id: u64,
+    pub name: String,
+    pub manufacturer: String,
+    pub path: String,
+    pub unique_id: String,
+    pub format: ExternalPluginFormat,
+    pub position: PedalPosition,
+    pub enabled: bool,
+    #[serde(default)]
+    pub preset_number: Option<i32>,
+    #[serde(default)]
+    pub saved_params: Vec<(usize, f32)>,
+    #[serde(skip)]
+    pub loading: bool,
+    #[serde(skip)]
+    pub load_error: Option<String>,
+    #[serde(skip)]
+    pub input_channels: usize,
+    #[serde(skip)]
+    pub output_channels: usize,
+    #[serde(skip)]
+    pub params: Vec<ExternalPluginParamInfo>,
+    #[serde(skip)]
+    pub presets: Vec<ExternalPluginPresetInfo>,
+}
+
+impl PluginSlot {
+    pub fn from_descriptor(
+        id: u64,
+        desc: &ExternalPluginDescriptor,
+        position: PedalPosition,
+    ) -> Self {
+        Self {
+            id,
+            name: desc.name.clone(),
+            manufacturer: desc.manufacturer.clone(),
+            path: desc.path.clone(),
+            unique_id: desc.unique_id.clone(),
+            format: desc.format,
+            position,
+            enabled: true,
+            preset_number: None,
+            saved_params: Vec::new(),
+            loading: true,
+            load_error: None,
+            input_channels: 0,
+            output_channels: 0,
+            params: Vec::new(),
+            presets: Vec::new(),
+        }
+    }
+
+    pub fn to_engine_spec(&self) -> PedalSpec {
+        let mut params = HashMap::with_capacity(1);
+        params.insert("slotId".to_string(), self.id as f64);
+        PedalSpec {
+            kind: "plugin".to_string(),
+            position: self.position.as_str().to_string(),
+            params,
+            voicing: RigVoicing::Guitar,
+        }
+    }
+
+    pub fn to_external_spec(&self) -> ExternalPluginSpec {
+        ExternalPluginSpec {
+            slot_id: self.id,
+            path: self.path.clone(),
+            unique_id: self.unique_id.clone(),
+            name: self.name.clone(),
+            manufacturer: self.manufacturer.clone(),
+            format: self.format,
+            preset_number: self.preset_number,
+            params: self.saved_params.clone(),
+        }
+    }
+}
+
 /// Complete serializable rig preset for Save/Load `.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RigPresetFile {
     pub name: String,
     pub params: RigParams,
     pub pedals: Vec<PedalSlot>,
+    #[serde(default)]
+    pub plugins: Vec<PluginSlot>,
     pub model_path: Option<PathBuf>,
     pub ir_path: Option<PathBuf>,
     #[serde(default)]

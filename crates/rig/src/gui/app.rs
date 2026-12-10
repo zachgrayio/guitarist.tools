@@ -19,6 +19,7 @@ use rig_core::metronome::{
 };
 use rig_core::rig::engine::LiveRigDriverOption;
 use rig_core::rig::gate::{INPUT_GATE_MAX_DB, INPUT_GATE_MIN_DB, INPUT_GATE_OFF_DB};
+use rig_core::rig::plugin_host::{ExternalPluginDescriptor, plugins_supported};
 use rig_session::{
     AMP_NODE_ID, BUFFER_SIZES, CAB_NODE_ID, ChainBlock, GATE_NODE_ID, PEDAL_CATALOG, PedalCategory,
     PedalPosition, Rgb, RigPresetFile, RigSession, find_pedal_def, pedal_sync_meta,
@@ -55,6 +56,14 @@ enum GridAction {
     OpenAddAt(usize),
 }
 
+const ACCENT_PLUGIN: Color32 = Color32::from_rgb(192, 132, 252);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddBlockTab {
+    Pedals,
+    Plugins,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Independent egui modal visibility, dual-mode repaint, and screenshot flags"
@@ -62,6 +71,11 @@ enum GridAction {
 struct GuiState {
     show_audio_settings: bool,
     show_add_pedal: bool,
+    add_block_tab: AddBlockTab,
+    plugin_search: String,
+    plugin_param_filter: String,
+    plugin_param_page: usize,
+    drawer_user_height: Option<f32>,
     insert_index: usize,
     dual_mode: bool,
     screenshot_path: Option<PathBuf>,
@@ -91,6 +105,11 @@ impl RigGuiApp {
             ui: GuiState {
                 show_audio_settings: false,
                 show_add_pedal: false,
+                add_block_tab: AddBlockTab::Pedals,
+                plugin_search: String::new(),
+                plugin_param_filter: String::new(),
+                plugin_param_page: 0,
+                drawer_user_height: None,
                 insert_index: 2,
                 dual_mode,
                 screenshot_path,
@@ -742,6 +761,31 @@ impl GuiFrame<'_> {
                     alert_dot: false,
                 }
             }
+            ChainBlock::Plugin(slot) => {
+                let category = match (slot.format.label(), slot.position) {
+                    ("AU", PedalPosition::Pre) => "AU PRE",
+                    ("AU", PedalPosition::Post) => "AU POST",
+                    (_, PedalPosition::Pre) => "VST3 PRE",
+                    (_, PedalPosition::Post) => "VST3 POST",
+                };
+                let subtitle = if slot.loading {
+                    "Loading..."
+                } else if slot.load_error.is_some() {
+                    "Load Error"
+                } else {
+                    slot.manufacturer.as_str()
+                };
+                TileSpec {
+                    category,
+                    title: &slot.name,
+                    subtitle,
+                    accent: ACCENT_PLUGIN,
+                    icon: TileIcon::Modulation,
+                    enabled: slot.enabled,
+                    selected,
+                    alert_dot: slot.load_error.is_some(),
+                }
+            }
         };
 
         let inter = cortex_grid_tile(ui, tile_w, id, &spec);
@@ -752,7 +796,7 @@ impl GuiFrame<'_> {
         }
 
         // Right-click menu
-        let is_pedal = matches!(block, ChainBlock::Pedal(_));
+        let removable = matches!(block, ChainBlock::Pedal(_) | ChainBlock::Plugin(_));
         inter.response.context_menu(|ui| {
             if ui.button("Toggle Bypass").clicked() {
                 actions.push(GridAction::ToggleBypass(id));
@@ -766,9 +810,14 @@ impl GuiFrame<'_> {
                 actions.push(GridAction::StepOrder { id, delta: 1 });
                 ui.close_menu();
             }
-            if is_pedal {
+            if removable {
                 ui.separator();
-                if ui.button("Remove Pedal").clicked() {
+                let remove_lbl = if matches!(block, ChainBlock::Plugin(_)) {
+                    "Remove Plugin"
+                } else {
+                    "Remove Pedal"
+                };
+                if ui.button(remove_lbl).clicked() {
                     actions.push(GridAction::RemovePedal(id));
                     ui.close_menu();
                 }
@@ -1620,27 +1669,121 @@ impl GuiFrame<'_> {
         }
     }
 
+    fn ideal_drawer_height(&self, ctx: &egui::Context) -> f32 {
+        let win_w = ctx.screen_rect().width().max(640.0);
+        let cols = (((win_w - 48.0) / 260.0).floor() as usize).clamp(2, 6);
+        match self.selected_id {
+            GATE_NODE_ID | CAB_NODE_ID => 186.0,
+            AMP_NODE_ID => 236.0,
+            slot_id => {
+                if let Some(ChainBlock::Plugin(p)) = self.chain.iter().find(|b| b.id() == slot_id) {
+                    if p.loading || p.load_error.is_some() {
+                        136.0
+                    } else {
+                        let visible = p.params.len().min(96);
+                        let rows = visible.div_ceil(cols).max(1);
+                        (104.0 + (rows as f32) * 26.0).clamp(168.0, 320.0)
+                    }
+                } else {
+                    192.0
+                }
+            }
+        }
+    }
+
     fn render_bottom_deck(&mut self, ctx: &egui::Context) {
+        let min_h = 128.0_f32;
+        let max_h = (ctx.screen_rect().height() - 190.0).max(240.0);
+        let drawer_h = self
+            .ui
+            .drawer_user_height
+            .unwrap_or_else(|| self.ideal_drawer_height(ctx))
+            .clamp(min_h, max_h);
+
         egui::TopBottomPanel::bottom("qc_parameter_deck")
-            .min_height(196.0)
+            .exact_height(drawer_h)
             .frame(
                 egui::Frame::new()
                     .fill(BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, BORDER_DIM))
-                    .inner_margin(Margin::symmetric(18, 14)),
+                    .inner_margin(Margin {
+                        left: 18,
+                        right: 18,
+                        top: 2,
+                        bottom: 10,
+                    }),
             )
             .show(ctx, |ui| {
+                // Explicit top-edge drag handle: drag vertically to resize, double-click to auto-fit.
+                let (grip_rect, grip_resp) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 9.0),
+                    Sense::click_and_drag(),
+                );
+                let active = grip_resp.hovered() || grip_resp.dragged();
+                if active {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
+                if grip_resp.dragged() {
+                    let next = (drawer_h - grip_resp.drag_delta().y).clamp(min_h, max_h);
+                    self.ui.drawer_user_height = Some(next);
+                }
+                if grip_resp.double_clicked() {
+                    self.ui.drawer_user_height = None;
+                }
+                let pill_w = 48.0_f32;
+                let pill_rect =
+                    egui::Rect::from_center_size(grip_rect.center(), Vec2::new(pill_w, 3.0));
+                ui.painter().rect_filled(
+                    pill_rect,
+                    CornerRadius::same(2),
+                    if active { ACCENT_CYAN } else { BORDER_DIM },
+                );
+                grip_resp.on_hover_text("Drag to resize drawer • Double-click to auto-fit");
+
+                ui.add_space(4.0);
+
+                let toast_h = if self
+                    .toast
+                    .as_ref()
+                    .is_some_and(|(_, when)| when.elapsed() < Duration::from_secs(4))
+                {
+                    18.0
+                } else {
+                    0.0
+                };
+                let body_h = (ui.available_height() - toast_h).max(40.0);
+
                 match self.selected_id {
-                    GATE_NODE_ID => self.render_gate_deck(ui),
-                    AMP_NODE_ID => self.render_amp_deck(ui),
-                    CAB_NODE_ID => self.render_cab_deck(ui),
-                    pedal_id => self.render_pedal_deck(ui, pedal_id),
+                    slot_id
+                        if self
+                            .chain
+                            .iter()
+                            .any(|b| matches!(b, ChainBlock::Plugin(p) if p.id == slot_id)) =>
+                    {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), body_h),
+                            Layout::top_down(Align::LEFT),
+                            |ui| self.render_plugin_deck(ui, slot_id),
+                        );
+                    }
+                    other => {
+                        ScrollArea::vertical()
+                            .id_salt(("inspector_body_scroll", other))
+                            .max_height(body_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match other {
+                                GATE_NODE_ID => self.render_gate_deck(ui),
+                                AMP_NODE_ID => self.render_amp_deck(ui),
+                                CAB_NODE_ID => self.render_cab_deck(ui),
+                                pedal_id => self.render_pedal_deck(ui, pedal_id),
+                            });
+                    }
                 }
 
                 // Subtle bottom toast line if present
                 if let Some((ref msg, when)) = self.toast {
                     if when.elapsed() < Duration::from_secs(4) {
-                        ui.add_space(4.0);
+                        ui.add_space(2.0);
                         ui.label(RichText::new(msg).size(10.5).color(ACCENT_GREEN));
                     } else {
                         self.toast = None;
@@ -2086,6 +2229,313 @@ impl GuiFrame<'_> {
             |p| format!("Active IR: {}", p.display()),
         );
         ui.label(RichText::new(desc).monospace().size(11.0).color(TEXT_MUTED));
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "External VST3/AU plugin inspector with Open UI launcher, presets, search filter, pagination, and full-width responsive slider grid"
+    )]
+    fn render_plugin_deck(&mut self, ui: &mut Ui, slot_id: u64) {
+        const PAGE_SIZE: usize = 96;
+        let mut pending_action: Option<GridAction> = None;
+        let mut toggle_enabled = false;
+        let mut open_native_ui = false;
+        let mut close_native_ui = false;
+        let mut param_updates: Vec<(usize, f32)> = Vec::new();
+        let mut preset_to_load: Option<i32> = None;
+
+        let Some(slot_snapshot) = self.chain.iter().find_map(|b| match b {
+            ChainBlock::Plugin(p) if p.id == slot_id => Some(p.clone()),
+            _ => None,
+        }) else {
+            self.selected_id = AMP_NODE_ID;
+            return;
+        };
+        let native_ui_open = self.is_plugin_ui_open(slot_id);
+
+        ui.horizontal(|ui| {
+            led_dot(ui, slot_snapshot.enabled, ACCENT_PLUGIN, 4.5);
+            ui.label(
+                RichText::new(&slot_snapshot.name)
+                    .strong()
+                    .size(13.0)
+                    .color(TEXT_PRIMARY),
+            );
+            if !slot_snapshot.manufacturer.is_empty() {
+                ui.label(
+                    RichText::new(format!("by {}", slot_snapshot.manufacturer))
+                        .size(11.0)
+                        .color(TEXT_SECONDARY),
+                );
+            }
+            ui.label(
+                RichText::new(format!(
+                    "{} · {}",
+                    slot_snapshot.format.label(),
+                    match slot_snapshot.position {
+                        PedalPosition::Pre => "PRE-AMP",
+                        PedalPosition::Post => "POST-AMP",
+                    }
+                ))
+                .monospace()
+                .size(10.0)
+                .color(ACCENT_PLUGIN),
+            );
+            if slot_snapshot.input_channels > 0 || slot_snapshot.output_channels > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "{}in/{}out",
+                        slot_snapshot.input_channels, slot_snapshot.output_channels
+                    ))
+                    .monospace()
+                    .size(10.0)
+                    .color(TEXT_MUTED),
+                );
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Remove").clicked() {
+                    pending_action = Some(GridAction::RemovePedal(slot_id));
+                }
+                if ui.button("Move Right").clicked() {
+                    pending_action = Some(GridAction::StepOrder {
+                        id: slot_id,
+                        delta: 1,
+                    });
+                }
+                if ui.button("Move Left").clicked() {
+                    pending_action = Some(GridAction::StepOrder {
+                        id: slot_id,
+                        delta: -1,
+                    });
+                }
+                if toggle_pill(
+                    ui,
+                    slot_snapshot.enabled,
+                    if slot_snapshot.enabled {
+                        "ENGAGED"
+                    } else {
+                        "BYPASSED"
+                    },
+                    ACCENT_PLUGIN,
+                )
+                .clicked()
+                {
+                    toggle_enabled = true;
+                }
+                if !slot_snapshot.loading && slot_snapshot.load_error.is_none() {
+                    if native_ui_open && ui.button("Close UI").clicked() {
+                        close_native_ui = true;
+                    }
+                    let open_lbl = if native_ui_open {
+                        "Focus UI"
+                    } else {
+                        "Open UI"
+                    };
+                    let open_btn = egui::Button::new(
+                        RichText::new(open_lbl)
+                            .strong()
+                            .size(11.5)
+                            .color(TEXT_PRIMARY),
+                    )
+                    .fill(if native_ui_open {
+                        Color32::from_rgb(56, 36, 86)
+                    } else {
+                        BG_ELEVATED
+                    })
+                    .stroke(Stroke::new(1.2_f32, ACCENT_PLUGIN));
+                    if ui
+                        .add(open_btn)
+                        .on_hover_text("Open this plugin's native VST3 editor window")
+                        .clicked()
+                    {
+                        open_native_ui = true;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        if slot_snapshot.loading {
+            ui.label(
+                RichText::new(format!("Loading {}...", slot_snapshot.name))
+                    .color(ACCENT_AMBER)
+                    .size(11.5),
+            );
+        } else if let Some(ref err) = slot_snapshot.load_error {
+            ui.label(
+                RichText::new(format!("Plugin error: {err}"))
+                    .color(ACCENT_RED)
+                    .size(11.5),
+            );
+        } else {
+            // Search, preset, and pagination toolbar
+            let mut filter_changed = false;
+            let needle = self.ui.plugin_param_filter.trim().to_lowercase();
+            let filtered: Vec<_> = slot_snapshot
+                .params
+                .iter()
+                .filter(|p| needle.is_empty() || p.name.to_lowercase().contains(&needle))
+                .collect();
+            let total_pages = filtered.len().div_ceil(PAGE_SIZE).max(1);
+            if self.ui.plugin_param_page >= total_pages {
+                self.ui.plugin_param_page = total_pages.saturating_sub(1);
+            }
+            let start = self.ui.plugin_param_page * PAGE_SIZE;
+            let end = (start + PAGE_SIZE).min(filtered.len());
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Params ({})", slot_snapshot.params.len()))
+                        .size(11.0)
+                        .color(TEXT_SECONDARY),
+                );
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.ui.plugin_param_filter)
+                        .hint_text("Filter parameters (e.g. gain, mix, tone, drive)...")
+                        .desired_width(260.0),
+                );
+                if resp.changed() {
+                    filter_changed = true;
+                }
+                if !self.ui.plugin_param_filter.is_empty() && ui.small_button("Clear").clicked() {
+                    self.ui.plugin_param_filter.clear();
+                    filter_changed = true;
+                }
+
+                if slot_snapshot.presets.len() >= 2 {
+                    ui.separator();
+                    let active_preset_name = slot_snapshot
+                        .preset_number
+                        .and_then(|num| {
+                            slot_snapshot
+                                .presets
+                                .iter()
+                                .find(|p| p.preset_number == num)
+                                .map(|p| p.name.as_str())
+                        })
+                        .unwrap_or("Factory Presets...");
+                    egui::ComboBox::from_id_salt(("plugin_presets", slot_id))
+                        .selected_text(active_preset_name)
+                        .width(200.0)
+                        .show_ui(ui, |ui| {
+                            for pr in &slot_snapshot.presets {
+                                let is_cur = slot_snapshot.preset_number == Some(pr.preset_number);
+                                if ui.selectable_label(is_cur, &pr.name).clicked() {
+                                    preset_to_load = Some(pr.preset_number);
+                                }
+                            }
+                        });
+                }
+
+                if total_pages > 1 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                self.ui.plugin_param_page + 1 < total_pages,
+                                egui::Button::new("Next ▶"),
+                            )
+                            .clicked()
+                        {
+                            self.ui.plugin_param_page += 1;
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{}–{} / {}  (p.{}/{})",
+                                start + 1,
+                                end,
+                                filtered.len(),
+                                self.ui.plugin_param_page + 1,
+                                total_pages
+                            ))
+                            .monospace()
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                        );
+                        if ui
+                            .add_enabled(self.ui.plugin_param_page > 0, egui::Button::new("◀ Prev"))
+                            .clicked()
+                        {
+                            self.ui.plugin_param_page = self.ui.plugin_param_page.saturating_sub(1);
+                        }
+                    });
+                }
+            });
+
+            if filter_changed {
+                self.ui.plugin_param_page = 0;
+            }
+
+            ui.add_space(6.0);
+            let avail_w = ui.available_width().max(260.0);
+            let cols = ((avail_w / 260.0).floor() as usize).clamp(2, 6);
+            let scroll_h = ui.available_height().max(40.0);
+
+            ScrollArea::vertical()
+                .id_salt(("plugin_params_scroll", slot_id))
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let inner_w = ui.available_width().max(240.0);
+                    let col_w = (inner_w / cols as f32).max(190.0);
+                    let label_w = (col_w * 0.36).clamp(76.0, 130.0);
+                    let slider_w = (col_w - label_w - 72.0).max(70.0);
+
+                    for row in filtered[start..end].chunks(cols) {
+                        ui.columns(cols, |columns| {
+                            for (col_idx, p) in row.iter().enumerate() {
+                                columns[col_idx].horizontal(|ui| {
+                                    ui.add_sized(
+                                        Vec2::new(label_w, 18.0),
+                                        egui::Label::new(
+                                            RichText::new(&p.name).size(11.0).color(TEXT_PRIMARY),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&p.name);
+                                    ui.spacing_mut().slider_width = slider_w;
+                                    let mut val = p.value;
+                                    let slider = egui::Slider::new(&mut val, 0.0..=1.0)
+                                        .fixed_decimals(2)
+                                        .suffix(if p.unit.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" {}", p.unit)
+                                        });
+                                    if ui.add(slider).changed() {
+                                        param_updates.push((p.index, val));
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(3.0);
+                    }
+                });
+        }
+
+        if open_native_ui {
+            self.open_plugin_ui(slot_id);
+        }
+        if close_native_ui {
+            self.close_plugin_ui(slot_id);
+        }
+        if toggle_enabled {
+            self.toggle_bypass(slot_id);
+        }
+        for (idx, val) in param_updates {
+            self.set_plugin_param(slot_id, idx, val);
+        }
+        if let Some(pr) = preset_to_load {
+            self.load_plugin_preset(slot_id, pr);
+        }
+        if let Some(act) = pending_action {
+            match act {
+                GridAction::RemovePedal(id) => self.remove_pedal(id),
+                GridAction::StepOrder { id, delta } => self.step_order(id, delta),
+                _ => {}
+            }
+        }
     }
 
     #[expect(
@@ -2635,78 +3085,219 @@ impl GuiFrame<'_> {
         self.ui.show_audio_settings = open;
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Add Block modal presents built-in stompboxes, TONE3000 cloud shortcuts, and searchable VST3/AU plugins"
+    )]
     fn render_add_pedal_window(&mut self, ctx: &egui::Context) {
         if !self.ui.show_add_pedal {
             return;
         }
         let mut open = self.ui.show_add_pedal;
         let mut added_kind: Option<&'static str> = None;
+        let mut added_plugin: Option<ExternalPluginDescriptor> = None;
         let mut open_t3k: Option<T3kFormatFilter> = None;
+        let mut trigger_scan = false;
+
+        if self.ui.add_block_tab == AddBlockTab::Plugins
+            && plugins_supported()
+            && !self.plugins_scanned_once
+            && !self.scanning_plugins
+        {
+            self.scan_installed_plugins();
+        }
+
+        let installed_snapshot = self.installed_plugins.clone();
+        let scanning = self.scanning_plugins;
 
         egui::Window::new("Add Block to Chain")
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
-            .default_width(480.0)
+            .resizable(true)
+            .default_width(510.0)
             .show(ctx, |ui| {
-                for category in [
-                    PedalCategory::Dynamics,
-                    PedalCategory::Drive,
-                    PedalCategory::Modulation,
-                ] {
-                    ui.label(RichText::new(category.label()).strong().color(ACCENT_CYAN));
-                    ui.horizontal_wrapped(|ui| {
-                        for def in PEDAL_CATALOG.iter().filter(|p| p.category == category) {
-                            let btn = egui::Button::new(
-                                RichText::new(format!("{} {}", def.brand, def.name))
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            self.ui.add_block_tab == AddBlockTab::Pedals,
+                            RichText::new("Stompboxes").strong(),
+                        )
+                        .clicked()
+                    {
+                        self.ui.add_block_tab = AddBlockTab::Pedals;
+                    }
+                    let plugin_tab_label = if cfg!(target_vendor = "apple") {
+                        "AU / VST3 Plugins"
+                    } else {
+                        "VST3 Plugins"
+                    };
+                    if ui
+                        .selectable_label(
+                            self.ui.add_block_tab == AddBlockTab::Plugins,
+                            RichText::new(plugin_tab_label).strong().color(ACCENT_PLUGIN),
+                        )
+                        .clicked()
+                    {
+                        self.ui.add_block_tab = AddBlockTab::Plugins;
+                    }
+                });
+                ui.separator();
+                ui.add_space(4.0);
+
+                match self.ui.add_block_tab {
+                    AddBlockTab::Pedals => {
+                        for category in [
+                            PedalCategory::Dynamics,
+                            PedalCategory::Drive,
+                            PedalCategory::Modulation,
+                        ] {
+                            ui.label(RichText::new(category.label()).strong().color(ACCENT_CYAN));
+                            ui.horizontal_wrapped(|ui| {
+                                for def in PEDAL_CATALOG.iter().filter(|p| p.category == category) {
+                                    let btn = egui::Button::new(
+                                        RichText::new(format!("{} {}", def.brand, def.name))
+                                            .color(TEXT_PRIMARY)
+                                            .size(11.5),
+                                    )
+                                    .fill(BG_ELEVATED)
+                                    .stroke(Stroke::new(1.2_f32, rgb(def.tile_accent())))
+                                    .min_size(Vec2::new(146.0, 28.0));
+                                    if ui.add(btn).clicked() {
+                                        added_kind = Some(def.kind);
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
+
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("TONE3000 Cloud Captures & IRs")
+                                .strong()
+                                .color(ACCENT_AMBER),
+                        );
+                        ui.horizontal(|ui| {
+                            let nam_btn = egui::Button::new(
+                                RichText::new("TONE3000 NAM Capture...")
                                     .color(TEXT_PRIMARY)
                                     .size(11.5),
                             )
                             .fill(BG_ELEVATED)
-                            .stroke(Stroke::new(1.2_f32, rgb(def.tile_accent())))
-                            .min_size(Vec2::new(146.0, 28.0));
-                            if ui.add(btn).clicked() {
-                                added_kind = Some(def.kind);
+                            .stroke(Stroke::new(1.2_f32, ACCENT_AMBER))
+                            .min_size(Vec2::new(220.0, 28.0));
+                            if ui.add(nam_btn).clicked() {
+                                open_t3k = Some(T3kFormatFilter::Nam);
                             }
+
+                            let ir_btn = egui::Button::new(
+                                RichText::new("TONE3000 Cabinet IR...")
+                                    .color(TEXT_PRIMARY)
+                                    .size(11.5),
+                            )
+                            .fill(BG_ELEVATED)
+                            .stroke(Stroke::new(1.2_f32, Color32::from_rgb(129, 140, 248)))
+                            .min_size(Vec2::new(220.0, 28.0));
+                            if ui.add(ir_btn).clicked() {
+                                open_t3k = Some(T3kFormatFilter::Ir);
+                            }
+                        });
+                    }
+                    AddBlockTab::Plugins => {
+                        if plugins_supported() {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.ui.plugin_search)
+                                        .hint_text("Search installed plugins...")
+                                        .desired_width(310.0),
+                                );
+                                let update_lbl = if scanning {
+                                    "Scanning..."
+                                } else {
+                                    "Update Plugins"
+                                };
+                                if ui
+                                    .add_enabled(!scanning, egui::Button::new(update_lbl))
+                                    .on_hover_text(format!(
+                                        "Rescan installed plugins and update cache ({})",
+                                        rig_session::default_settings_cache_path().display()
+                                    ))
+                                    .clicked()
+                                {
+                                    trigger_scan = true;
+                                }
+                            });
+                            if !scanning && !installed_snapshot.is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} cached plugins • click Update Plugins after installing new VST3s",
+                                        installed_snapshot.len()
+                                    ))
+                                    .size(10.0)
+                                    .color(TEXT_MUTED),
+                                );
+                            }
+                            ui.add_space(4.0);
+
+                            if scanning {
+                                ui.label(
+                                    RichText::new("Scanning installed plugins in background...")
+                                        .color(ACCENT_AMBER)
+                                        .size(11.5),
+                                );
+                            } else if installed_snapshot.is_empty() {
+                                ui.label(
+                                    RichText::new("No plugins found. Click Rescan to search standard system plugin folders.")
+                                        .color(TEXT_MUTED)
+                                        .size(11.5),
+                                );
+                            } else {
+                                let needle = self.ui.plugin_search.trim().to_lowercase();
+                                ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                                    for desc in &installed_snapshot {
+                                        if !needle.is_empty()
+                                            && !desc.name.to_lowercase().contains(&needle)
+                                            && !desc.manufacturer.to_lowercase().contains(&needle)
+                                            && !desc.plugin_type.to_lowercase().contains(&needle)
+                                        {
+                                            continue;
+                                        }
+                                        let label = format!(
+                                            "{}  —  {}  [{} · {}]",
+                                            desc.name,
+                                            desc.manufacturer,
+                                            desc.format.label(),
+                                            desc.plugin_type
+                                        );
+                                        let btn = egui::Button::new(
+                                            RichText::new(label).color(TEXT_PRIMARY).size(11.5),
+                                        )
+                                        .fill(BG_ELEVATED)
+                                        .stroke(Stroke::new(1.0_f32, ACCENT_PLUGIN))
+                                        .min_size(Vec2::new(ui.available_width(), 28.0));
+                                        if ui.add(btn).clicked() {
+                                            added_plugin = Some(desc.clone());
+                                        }
+                                    }
+                                });
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "External plugin hosting is disabled in this build.\n\
+                                     Rebuild with `--features plugins` to scan and load VST3/AU plugins.",
+                                )
+                                .color(ACCENT_AMBER)
+                                .size(11.5),
+                            );
                         }
-                    });
-                    ui.add_space(6.0);
+                    }
                 }
-
-                ui.separator();
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("TONE3000 Cloud Captures & IRs")
-                        .strong()
-                        .color(ACCENT_AMBER),
-                );
-                ui.horizontal(|ui| {
-                    let nam_btn = egui::Button::new(
-                        RichText::new("TONE3000 NAM Capture...")
-                            .color(TEXT_PRIMARY)
-                            .size(11.5),
-                    )
-                    .fill(BG_ELEVATED)
-                    .stroke(Stroke::new(1.2_f32, ACCENT_AMBER))
-                    .min_size(Vec2::new(220.0, 28.0));
-                    if ui.add(nam_btn).clicked() {
-                        open_t3k = Some(T3kFormatFilter::Nam);
-                    }
-
-                    let ir_btn = egui::Button::new(
-                        RichText::new("TONE3000 Cabinet IR...")
-                            .color(TEXT_PRIMARY)
-                            .size(11.5),
-                    )
-                    .fill(BG_ELEVATED)
-                    .stroke(Stroke::new(1.2_f32, Color32::from_rgb(129, 140, 248)))
-                    .min_size(Vec2::new(220.0, 28.0));
-                    if ui.add(ir_btn).clicked() {
-                        open_t3k = Some(T3kFormatFilter::Ir);
-                    }
-                });
             });
 
+        if trigger_scan {
+            self.scan_installed_plugins();
+        }
         if let Some(fmt) = open_t3k {
             self.selected_id = match fmt {
                 T3kFormatFilter::Nam => AMP_NODE_ID,
@@ -2715,10 +3306,14 @@ impl GuiFrame<'_> {
             self.t3k.open_for_format_gui(fmt);
             open = false;
         }
-
         if let Some(kind) = added_kind {
             let idx = self.ui.insert_index;
             self.add_pedal_at(kind, idx);
+            open = false;
+        }
+        if let Some(desc) = added_plugin {
+            let idx = self.ui.insert_index;
+            self.add_plugin_at(&desc, idx);
             open = false;
         }
         self.ui.show_add_pedal = open;

@@ -10,6 +10,10 @@ rust-version = "1.100.1"
 name = "rig"
 path = "src/main.rs"
 
+[features]
+default = []
+plugins = ["rig-core/plugins", "rig-session/plugins"]
+
 [dependencies]
 rig-core = { path = "../rig-core" }
 rig-session = { path = "../rig-session" }

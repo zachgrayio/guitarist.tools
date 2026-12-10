@@ -11,6 +11,7 @@ pub mod filters;
 pub mod gate;
 pub mod modulation;
 pub mod pedals;
+pub mod plugin_host;
 pub mod resampler;
 pub mod ring;
 pub mod shaper;

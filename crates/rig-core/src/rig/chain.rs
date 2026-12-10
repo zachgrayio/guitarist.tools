@@ -16,8 +16,8 @@ use super::compressor::{Compressor, CompressorSettings};
 use super::convolver::Convolver;
 use super::filters::{Biquad, BiquadKind, DcBlocker};
 use super::gate::{DEFAULT_INPUT_GATE_DB, INPUT_GATE_MIN_DB, InputNoiseGate};
-use super::modulation::TempoContext;
 use super::pedals::{PedalChain, RigVoicing};
+use super::plugin_host::HostedPlugin;
 use super::resampler::RateBridge;
 use crate::metronome::{MetronomeConfig, MetronomeEngine, MetronomeStatus};
 
@@ -170,6 +170,12 @@ pub struct RigChain {
     pedals: Box<PedalChain>,
     pending_pedals: Option<Box<PedalChain>>,
     retired_pedals: Option<Box<PedalChain>>,
+    /// Live hosted external plugins (VST3/AU), pre-reserved so inserts never allocate on RT thread.
+    #[expect(
+        clippy::vec_box,
+        reason = "HostedPlugin is transferred as Box<HostedPlugin> across RT command/garbage channels without copying large scratch buffers or allocating during retirement"
+    )]
+    plugins: Vec<Box<HostedPlugin>>,
     swap_gain: f32,
     swap_down: f32,
     swap_up: f32,
@@ -214,6 +220,7 @@ impl RigChain {
             pedals: Box::new(PedalChain::empty()),
             pending_pedals: None,
             retired_pedals: None,
+            plugins: Vec::with_capacity(16),
             swap_gain: 1.0,
             swap_down: 1.0 / (SWAP_DOWN_SEC * sample_rate.max(8000.0)),
             swap_up: 1.0 / (SWAP_UP_SEC * sample_rate.max(8000.0)),
@@ -300,6 +307,44 @@ impl RigChain {
         self.retired_pedals.take()
     }
 
+    /// Installs or replaces a hosted external plugin by `slot_id`, returning any displaced
+    /// instance so the caller can drop it off the audio thread.
+    pub fn install_plugin(&mut self, plugin: Box<HostedPlugin>) -> Option<Box<HostedPlugin>> {
+        let id = plugin.slot_id();
+        if let Some(existing) = self.plugins.iter_mut().find(|p| p.slot_id() == id) {
+            return Some(std::mem::replace(existing, plugin));
+        }
+        if self.plugins.len() < self.plugins.capacity() {
+            self.plugins.push(plugin);
+            None
+        } else {
+            // Avoid reallocating on the audio thread if >16 simultaneous plugins are somehow added.
+            Some(plugin)
+        }
+    }
+
+    /// Removes a hosted external plugin by `slot_id`, returning it to drop off the audio thread.
+    pub fn remove_plugin(&mut self, slot_id: u64) -> Option<Box<HostedPlugin>> {
+        self.plugins
+            .iter()
+            .position(|p| p.slot_id() == slot_id)
+            .map(|idx| self.plugins.swap_remove(idx))
+    }
+
+    /// Updates one normalized parameter on an installed plugin instance (real-time safe).
+    pub fn set_plugin_param(&mut self, slot_id: u64, param_index: usize, value: f32) {
+        if let Some(plugin) = self.plugins.iter_mut().find(|p| p.slot_id() == slot_id) {
+            plugin.set_parameter(param_index, value);
+        }
+    }
+
+    /// Loads a factory preset on an installed plugin instance.
+    pub fn load_plugin_preset(&mut self, slot_id: u64, preset_number: i32) {
+        if let Some(plugin) = self.plugins.iter_mut().find(|p| p.slot_id() == slot_id) {
+            plugin.load_preset(preset_number);
+        }
+    }
+
     pub const fn set_output_open(&mut self, open: bool) {
         self.gate_target = if open { 1.0 } else { 0.0 };
     }
@@ -333,15 +378,17 @@ impl RigChain {
         let start_q = self.metronome.quarter_pos();
         let q_step = (met_cfg.bpm / 60.0) / f64::from(self.sample_rate.max(8_000.0));
         self.process_mono_section(left, start_q, q_step);
-        for (i, (l, r)) in left.iter_mut().zip(right[..n].iter_mut()).enumerate() {
+        self.pedals.process_post_block(
+            left,
+            &mut right[..n],
+            start_q,
+            q_step,
+            met_cfg,
+            &mut self.plugins,
+        );
+        for (l, r) in left.iter_mut().zip(right[..n].iter_mut()) {
             self.advance_swap();
-            let tempo = TempoContext {
-                bpm: met_cfg.bpm,
-                time_sig: met_cfg.time_sig,
-                quarter_pos: start_q + (i as f64) * q_step,
-            };
-            let (pl, pr) = self.pedals.process_post(*l, tempo);
-            let (ll, lr) = self.limiter.process_stereo(pl, pr);
+            let (ll, lr) = self.limiter.process_stereo(*l, *r);
             self.gate_gain += (self.gate_target - self.gate_gain) * self.gate_coef;
             let g = self.master * self.gate_gain * self.swap_gain;
             let click = self.metronome.next_sample();
@@ -390,15 +437,11 @@ impl RigChain {
     fn process_mono_section(&mut self, io: &mut [f32], start_q: f64, q_step: f64) {
         let p = self.params;
         let met_cfg = self.metronome.config();
-        for (i, s) in io.iter_mut().enumerate() {
-            let gated = self.input_gate.process(*s * self.trim);
-            let tempo = TempoContext {
-                bpm: met_cfg.bpm,
-                time_sig: met_cfg.time_sig,
-                quarter_pos: start_q + (i as f64) * q_step,
-            };
-            *s = self.pedals.process_pre(gated, tempo);
+        for s in io.iter_mut() {
+            *s = self.input_gate.process(*s * self.trim);
         }
+        self.pedals
+            .process_pre_block(io, start_q, q_step, met_cfg, &mut self.plugins);
 
         if p.nam_enabled {
             self.run_nam(io);
@@ -615,6 +658,10 @@ mod tests {
         assert!(power(f0) > 50.0 * power(f0 * 48_000.0 / 44_100.0));
     }
 
+    #[expect(
+        clippy::unnecessary_box_returns,
+        reason = "Test helper passes boxed PedalChain directly into RigChain::set_pedals"
+    )]
     fn board(kinds: &[(&str, &str)]) -> Box<PedalChain> {
         let specs: Vec<_> = kinds
             .iter()

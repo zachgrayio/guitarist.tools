@@ -13,6 +13,7 @@ use ratatui::widgets::{
 };
 use rig_core::metronome::NoteDuration;
 use rig_core::rig::gate::{INPUT_GATE_MAX_DB, INPUT_GATE_MIN_DB, INPUT_GATE_OFF_DB};
+use rig_core::rig::plugin_host::plugins_supported;
 use rig_session::{ChainBlock, PedalPosition, Rgb, RigSession, find_pedal_def, pedal_sync_meta};
 use tui_scrollview::{ScrollView, ScrollbarVisibility};
 
@@ -36,6 +37,7 @@ const ACCENT_CYAN: Color = Color::Rgb(56, 189, 248);
 const ACCENT_GREEN: Color = Color::Rgb(34, 197, 94);
 const ACCENT_RED: Color = Color::Rgb(239, 68, 68);
 const ACCENT_CAB: Color = Color::Rgb(129, 140, 248);
+const ACCENT_PLUGIN: Color = Color::Rgb(192, 132, 252);
 
 const fn rgb(c: Rgb) -> Color {
     Color::Rgb(c[0], c[1], c[2])
@@ -44,7 +46,7 @@ const fn rgb(c: Rgb) -> Color {
 struct FaceplateKnob {
     param_idx: usize,
     short: char,
-    label: &'static str,
+    label: String,
     norm: f64,
     accent: Color,
 }
@@ -82,6 +84,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut TuiApp, session: &RigSession, t3k
     match app.modal {
         ModalOverlay::None => {}
         ModalOverlay::AddPedal => render_add_pedal_modal(frame, area, app),
+        ModalOverlay::AddPlugin => render_add_plugin_modal(frame, area, app, session),
         ModalOverlay::AudioSettings => render_audio_modal(frame, area, app, session),
         ModalOverlay::Tuner => render_tuner_modal(frame, area, app, session),
         ModalOverlay::Presets => render_presets_modal(frame, area, app, session),
@@ -828,7 +831,7 @@ fn render_tile_into_buffer(
             let is_dragging_this = matches!(app.dragging_knob, Some((si, pi, _)) if si == slot_idx && pi == k.param_idx);
             let props = KnobProps {
                 short: k.short,
-                label: k.label,
+                label: &k.label,
                 norm: k.norm,
                 accent: k.accent,
                 active: is_dragging_this,
@@ -850,6 +853,10 @@ fn render_tile_into_buffer(
     knob_rects
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Builds tile title, accent, status badge, and faceplate faders across Gate, Amp, Cab, Pedal, and Plugin blocks"
+)]
 fn tile_metadata_and_knobs(
     session: &RigSession,
     block: &ChainBlock,
@@ -870,7 +877,7 @@ fn tile_metadata_and_knobs(
             let knobs = vec![FaceplateKnob {
                 param_idx: 0,
                 short: 'G',
-                label: "GATE",
+                label: "GATE".to_string(),
                 norm,
                 accent: if session.status.input_gate_clamping {
                     ACCENT_RED
@@ -892,21 +899,21 @@ fn tile_metadata_and_knobs(
                 FaceplateKnob {
                     param_idx: 1,
                     short: 'I',
-                    label: "IN",
+                    label: "IN".to_string(),
                     norm: (f64::from(session.params.input_db) + 20.0) / 40.0,
                     accent: ACCENT_AMBER,
                 },
                 FaceplateKnob {
                     param_idx: 2,
                     short: 'O',
-                    label: "OUT",
+                    label: "OUT".to_string(),
                     norm: (f64::from(session.params.output_db) + 24.0) / 36.0,
                     accent: ACCENT_AMBER,
                 },
                 FaceplateKnob {
                     param_idx: 3,
                     short: 'B',
-                    label: "BASS",
+                    label: "BASS".to_string(),
                     norm: f64::from(session.params.bass) / 10.0,
                     accent: ACCENT_CYAN,
                 },
@@ -954,7 +961,7 @@ fn tile_metadata_and_knobs(
                     FaceplateKnob {
                         param_idx: i,
                         short: k.label.chars().next().unwrap_or('K'),
-                        label: k.label,
+                        label: k.label.to_string(),
                         norm,
                         accent,
                     }
@@ -969,9 +976,43 @@ fn tile_metadata_and_knobs(
                 knobs,
             )
         }
+        ChainBlock::Plugin(slot) => {
+            let knobs: Vec<FaceplateKnob> = slot
+                .params
+                .iter()
+                .take(3)
+                .enumerate()
+                .map(|(i, p)| FaceplateKnob {
+                    param_idx: i,
+                    short: p.name.chars().next().unwrap_or('P'),
+                    label: p.name.clone(),
+                    norm: f64::from(p.value.clamp(0.0, 1.0)),
+                    accent: ACCENT_PLUGIN,
+                })
+                .collect();
+            let badge = if slot.loading {
+                Some("LOAD")
+            } else if slot.load_error.is_some() {
+                Some("ERR")
+            } else {
+                Some(slot.format.label())
+            };
+            (
+                slot.name.clone(),
+                ACCENT_PLUGIN,
+                slot.enabled,
+                slot.load_error.is_some(),
+                badge,
+                knobs,
+            )
+        }
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Renders the 2-column bottom inspector header, parameter sliders, and hitboxes for the selected block"
+)]
 fn render_inspector(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &RigSession) {
     let focused = app.focus == FocusPane::Inspector;
     let title = match app.block_at(session, app.cursor) {
@@ -997,8 +1038,29 @@ fn render_inspector(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session
                 def.category.label()
             )
         }
+        Some(ChainBlock::Plugin(slot)) => {
+            let pos = match slot.position {
+                PedalPosition::Pre => "PRE-AMP",
+                PedalPosition::Post => "POST-AMP FX",
+            };
+            let state_note = if slot.loading {
+                " · LOADING..."
+            } else if slot.load_error.is_some() {
+                " · LOAD ERROR"
+            } else {
+                ""
+            };
+            format!(
+                " INSPECTOR ─ {} ({}) [{} · {}{}] ",
+                slot.name,
+                slot.manufacturer,
+                slot.format.label(),
+                pos,
+                state_note
+            )
+        }
         None => format!(
-            " INSPECTOR ─ Empty Slot #{} ─ Press 'a' or double-click to add pedal ",
+            " INSPECTOR ─ Empty Slot #{} ─ Press 'a' pedal / 'v' VST3 plugin ",
             app.cursor + 1
         ),
     };
@@ -1260,6 +1322,25 @@ fn build_inspector_rows(app: &TuiApp, session: &RigSession) -> Vec<InspectorRow>
             }
             rows
         }
+        Some(ChainBlock::Plugin(slot)) => slot
+            .params
+            .iter()
+            .take(16)
+            .map(|p| {
+                let pct = p.value * 100.0;
+                let value_text = if p.unit.is_empty() {
+                    format!("{pct:.0}%")
+                } else {
+                    format!("{pct:.0}% {}", p.unit)
+                };
+                InspectorRow {
+                    label: p.name.clone(),
+                    value_text,
+                    norm: Some(f64::from(p.value.clamp(0.0, 1.0))),
+                    accent: ACCENT_PLUGIN,
+                }
+            })
+            .collect(),
         None => Vec::new(),
     }
 }
@@ -1452,6 +1533,188 @@ fn render_add_pedal_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
     frame.render_stateful_widget(
         Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::default().fg(BORDER_DIM)),
         sections[3],
+        &mut sb_state,
+    );
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Searchable VST3/AU plugin modal with live filter, rescan hint, and clickable table"
+)]
+fn render_add_plugin_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &mut TuiApp,
+    session: &RigSession,
+) {
+    let w = area.width.saturating_sub(6).clamp(50, 78);
+    let h = area.height.saturating_sub(4).clamp(14, 24);
+    let popup = centered_rect(w, h, area);
+    app.modal_area = popup;
+    frame.render_widget(Clear, popup);
+
+    let title = if cfg!(target_vendor = "apple") {
+        " Add AudioUnit / VST3 Plugin "
+    } else {
+        " Add VST3 Plugin "
+    };
+    let bottom_hints =
+        " Type: filter │ ↑↓/Click: select │ Enter: insert │ F5: update cache │ Esc: close ";
+    let block = Block::default()
+        .title(Span::styled(
+            title,
+            Style::default()
+                .fg(ACCENT_PLUGIN)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(
+            truncate(bottom_hints, popup.width.saturating_sub(4) as usize),
+            Style::default().fg(TEXT_MUTED),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(ACCENT_PLUGIN))
+        .style(Style::default().bg(BG_PANEL));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    if !plugins_supported() {
+        frame.render_widget(
+            Paragraph::new(
+                "  External plugin hosting is disabled in this build.\n  Rebuild with `--features plugins` to host VST3/AU plugins.",
+            )
+            .style(Style::default().fg(ACCENT_AMBER)),
+            inner,
+        );
+        return;
+    }
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(4),
+        ])
+        .split(inner);
+
+    let search_line = if app.add_plugin_filter.is_empty() {
+        Line::from(vec![
+            Span::styled(" 🔍 ", Style::default().fg(ACCENT_PLUGIN)),
+            Span::styled(
+                "Type to filter installed plugins...",
+                Style::default().fg(TEXT_MUTED),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" 🔍 ", Style::default().fg(ACCENT_PLUGIN)),
+            Span::styled(
+                app.add_plugin_filter.clone(),
+                Style::default()
+                    .fg(TEXT_PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("▏", Style::default().fg(ACCENT_PLUGIN)),
+        ])
+    };
+    frame.render_widget(
+        Paragraph::new(search_line).style(Style::default().bg(Color::Rgb(22, 26, 36))),
+        sections[0],
+    );
+    frame.render_widget(
+        Paragraph::new("─".repeat(sections[1].width as usize))
+            .style(Style::default().fg(BORDER_DIM)),
+        sections[1],
+    );
+
+    if session.scanning_plugins {
+        frame.render_widget(
+            Paragraph::new("  Scanning installed plugins in background...")
+                .style(Style::default().fg(ACCENT_AMBER)),
+            sections[2],
+        );
+        return;
+    }
+
+    let filtered = app.filtered_plugins(session);
+    if filtered.is_empty() {
+        frame.render_widget(
+            Paragraph::new("  No matching plugins found (press F5 to rescan).")
+                .style(Style::default().fg(TEXT_MUTED)),
+            sections[2],
+        );
+        return;
+    }
+    if app.add_plugin_cursor >= filtered.len() {
+        app.add_plugin_cursor = filtered.len() - 1;
+    }
+
+    let table_area = Rect::new(
+        sections[2].x,
+        sections[2].y,
+        sections[2].width.saturating_sub(1),
+        sections[2].height,
+    );
+    let header = Row::new(["Plugin", "Vendor", "Type", "Fmt"])
+        .style(Style::default().fg(TEXT_MUTED).add_modifier(Modifier::BOLD))
+        .bottom_margin(0);
+
+    let rows: Vec<Row<'_>> = filtered
+        .iter()
+        .map(|d| {
+            Row::new([
+                Cell::from(d.name.as_str()).style(Style::default().fg(TEXT_PRIMARY)),
+                Cell::from(d.manufacturer.as_str()).style(Style::default().fg(TEXT_MUTED)),
+                Cell::from(d.plugin_type.as_str()).style(Style::default().fg(ACCENT_CYAN)),
+                Cell::from(d.format.label()).style(Style::default().fg(ACCENT_PLUGIN)),
+            ])
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(42),
+            Constraint::Percentage(30),
+            Constraint::Percentage(18),
+            Constraint::Percentage(10),
+        ],
+    )
+    .header(header)
+    .row_highlight_style(
+        Style::default()
+            .bg(Color::Rgb(38, 42, 62))
+            .fg(TEXT_PRIMARY)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▸ ");
+
+    let mut tstate = TableState::default().with_selected(Some(app.add_plugin_cursor));
+    frame.render_stateful_widget(table, table_area, &mut tstate);
+
+    let offset = tstate.offset();
+    let visible_rows = table_area.height.saturating_sub(1) as usize;
+    for vi in 0..visible_rows {
+        let data_idx = offset + vi;
+        if data_idx >= filtered.len() {
+            break;
+        }
+        app.modal_row_hits.push((
+            data_idx,
+            Rect::new(
+                table_area.x,
+                table_area.y + 1 + vi as u16,
+                table_area.width,
+                1,
+            ),
+        ));
+    }
+
+    let mut sb_state = ScrollbarState::new(filtered.len()).position(app.add_plugin_cursor);
+    frame.render_stateful_widget(
+        Scrollbar::new(ScrollbarOrientation::VerticalRight).style(Style::default().fg(BORDER_DIM)),
+        sections[2],
         &mut sb_state,
     );
 }
@@ -1677,8 +1940,8 @@ fn render_help_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp) {
         ),
         ("Space / Right-click", "Bypass / Engage selected block"),
         (
-            "a / d / r / Tab",
-            "+Pedal / Delete pedal / Reset knobs / Focus Inspector",
+            "a / v / u / d / r / Tab",
+            "+Pedal / +VST3 / Open Plugin UI / Delete / Reset / Focus Inspector",
         ),
         ("+ / - / 0 / q", "Zoom in / Zoom out / Auto zoom / Quit"),
     ];

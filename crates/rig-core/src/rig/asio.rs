@@ -24,7 +24,9 @@ use windows::Win32::System::Registry::{
 use windows::core::{GUID, HRESULT, PCWSTR, PWSTR};
 
 use super::chain::{MAX_BLOCK, RigChain};
-use super::engine::{Garbage, LiveRigStartConfig, LiveRigStatus, Meters, RigCommand};
+use super::engine::{
+    Garbage, LiveRigStartConfig, LiveRigStatus, Meters, RigCommand, apply_rig_command,
+};
 use crate::devices::is_guitar_interface_or_modeler;
 
 // ASIO error codes
@@ -556,10 +558,6 @@ struct AsioCallbackState {
 
 static ACTIVE_STATE: AtomicPtr<AsioCallbackState> = AtomicPtr::new(ptr::null_mut());
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Real-time ASIO bufferSwitch callback handles input decode, DSP, CPU timing, and output encode"
-)]
 unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_process: i32) {
     let ptr = ACTIVE_STATE.load(Ordering::Acquire);
     if ptr.is_null() {
@@ -575,30 +573,7 @@ unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_proces
     let total = state.buffer_frames;
 
     while let Ok(cmd) = state.rig_rx.try_recv() {
-        match cmd {
-            RigCommand::Params(p) => state.chain.set_params(p),
-            RigCommand::OutputOpen(open) => state.chain.set_output_open(open),
-            RigCommand::Model(m) => {
-                state
-                    .meters
-                    .model_loaded
-                    .store(m.is_some(), Ordering::Relaxed);
-                if let Some(old) = state.chain.set_model(m) {
-                    retire(&state.garbage_tx, Garbage::Model(old));
-                }
-            }
-            RigCommand::Ir(ir) => {
-                if let Some(old) = state.chain.set_ir(ir) {
-                    retire(&state.garbage_tx, Garbage::Ir(old));
-                }
-            }
-            RigCommand::Pedals(p) => {
-                if let Some(displaced) = state.chain.set_pedals(p) {
-                    retire(&state.garbage_tx, Garbage::Pedals(displaced));
-                }
-            }
-            RigCommand::Metronome(m) => state.chain.set_metronome(m),
-        }
+        apply_rig_command(&mut state.chain, &state.meters, &state.garbage_tx, cmd);
     }
 
     let in_ch = (state.meters.input_channel.load(Ordering::Relaxed) as usize)
