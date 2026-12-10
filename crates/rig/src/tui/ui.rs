@@ -1817,21 +1817,33 @@ fn render_audio_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, sessi
 }
 
 fn render_presets_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, session: &RigSession) {
-    let popup = centered_rect(60, 12, area);
+    let rows = TuiApp::preset_modal_rows(session);
+    let desired_h = (rows.len() as u16 + 4).clamp(12, area.height.saturating_sub(4).max(12));
+    let popup = centered_rect(66, desired_h, area);
     app.modal_area = popup;
     frame.render_widget(Clear, popup);
 
+    let title_prefix = if session.active_user_preset_path.is_some() {
+        "★ "
+    } else {
+        ""
+    };
+    let bottom_hint = if app.preset_naming {
+        " Type name │ Enter: save new preset │ Esc: cancel "
+    } else {
+        " Click/Enter: select │ d: delete user preset │ Esc/f: close "
+    };
     let block = Block::default()
         .title(Span::styled(
-            format!(" Presets & Files ─ {} ", truncate(&session.preset_name, 26)),
+            format!(
+                " Presets & Files ─ {title_prefix}{} ",
+                truncate(&session.preset_name, 26)
+            ),
             Style::default()
                 .fg(ACCENT_CYAN)
                 .add_modifier(Modifier::BOLD),
         ))
-        .title_bottom(Span::styled(
-            " Click/Enter: select │ Esc/f: close ",
-            Style::default().fg(TEXT_MUTED),
-        ))
+        .title_bottom(Span::styled(bottom_hint, Style::default().fg(TEXT_MUTED)))
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
         .border_style(Style::default().fg(ACCENT_CYAN))
@@ -1839,21 +1851,41 @@ fn render_presets_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, ses
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let items = [
-        ("Starter Rig", "5153 Modern High-Gain"),
-        ("Starter Rig", "JCM800 Classic Crunch"),
-        ("Starter Rig", "Deluxe Clean + Chorus"),
-        ("Preset File", "Browse Preset JSON..."),
-        ("Preset File", "Save Preset JSON..."),
-        ("Amp Model", "Browse .nam Capture..."),
-        ("Cabinet IR", "Browse .wav / .flac IR..."),
-        ("TONE3000", "Open Cloud Library & Live Audition..."),
-    ];
-    for (i, (tag, label)) in items.iter().enumerate() {
-        if i as u16 >= inner.height {
-            break;
-        }
-        let row_rect = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+    let mut start_y = inner.y;
+    if app.preset_naming && inner.height >= 2 {
+        let prompt_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+        let prompt_line = Line::from(vec![
+            Span::styled(
+                " New Name: ",
+                Style::default()
+                    .fg(ACCENT_AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}▌", app.preset_name_input),
+                Style::default()
+                    .fg(TEXT_PRIMARY)
+                    .bg(Color::Rgb(30, 38, 52))
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(prompt_line), prompt_rect);
+        start_y = start_y.saturating_add(2);
+    }
+
+    let list_height = inner.height.saturating_sub(start_y.saturating_sub(inner.y)) as usize;
+    let scroll_offset = app
+        .preset_cursor
+        .saturating_sub(list_height.saturating_sub(1));
+
+    for (vi, (i, (tag, label, _kind))) in rows
+        .iter()
+        .enumerate()
+        .skip(scroll_offset)
+        .take(list_height)
+        .enumerate()
+    {
+        let row_rect = Rect::new(inner.x, start_y + vi as u16, inner.width, 1);
         app.modal_row_hits.push((i, row_rect));
         let sel = i == app.preset_cursor;
         let bg = if sel {
@@ -1861,7 +1893,8 @@ fn render_presets_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, ses
         } else {
             BG_PANEL
         };
-        let pad_len = (inner.width as usize).saturating_sub(18 + label.chars().count());
+        let shown_label = truncate(label, (inner.width as usize).saturating_sub(18));
+        let pad_len = (inner.width as usize).saturating_sub(18 + shown_label.chars().count());
         let line = Line::from(vec![
             Span::styled(
                 format!(" {} {:<13} ", if sel { "▸" } else { " " }, tag),
@@ -1870,7 +1903,7 @@ fn render_presets_modal(frame: &mut Frame<'_>, area: Rect, app: &mut TuiApp, ses
                     .bg(bg),
             ),
             Span::styled(
-                format!("{label}{}", " ".repeat(pad_len)),
+                format!("{shown_label}{}", " ".repeat(pad_len)),
                 Style::default()
                     .fg(TEXT_PRIMARY)
                     .bg(bg)

@@ -442,6 +442,7 @@ pub enum T3kEvent {
         is_full_rig: bool,
         path: PathBuf,
         purpose: DownloadPurpose,
+        asset_ref: rig_session::Tone3000AssetRef,
     },
     DownloadError {
         model_id: u64,
@@ -946,6 +947,26 @@ fn worker_loop(
                 purpose,
             } => match download_model_file(&mut state, &tone, &model, purpose) {
                 Ok(path) => {
+                    let creator = tone.user.username.trim();
+                    let format = if tone.format.trim().is_empty() {
+                        if tone.is_ir() {
+                            "ir".to_string()
+                        } else {
+                            "nam".to_string()
+                        }
+                    } else {
+                        tone.format.clone()
+                    };
+                    let asset_ref = rig_session::Tone3000AssetRef {
+                        tone_id: tone.id,
+                        model_id: model.id,
+                        tone_title: tone.title.clone(),
+                        model_name: model.name.clone(),
+                        creator: creator.to_string(),
+                        format,
+                        download_url: (!model.model_url.trim().is_empty())
+                            .then(|| model.model_url.clone()),
+                    };
                     let _ = event_tx.send(T3kEvent::ModelReady {
                         model_id: model.id,
                         title: format!("{} — {}", tone.title, model.name),
@@ -953,6 +974,7 @@ fn worker_loop(
                         is_full_rig: tone.gear == "amp-cab" || tone.gear == "full-rig",
                         path,
                         purpose,
+                        asset_ref,
                     });
                 }
                 Err(error) => {

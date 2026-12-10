@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use rig_session::{DiscoveredAsset, RigSession, discover_user_library_assets};
+use rig_session::{DiscoveredAsset, RigSession, Tone3000AssetRef, discover_user_library_assets};
 
 use crate::tone3000::{
     DownloadPurpose, T3kConfig, T3kController, T3kEvent, T3kFeedRequest, T3kFormatFilter,
@@ -87,10 +87,12 @@ pub enum Tone3000Action {
         path: PathBuf,
         label: String,
         is_full_rig: bool,
+        asset_ref: Tone3000AssetRef,
     },
     AuditionIr {
         path: PathBuf,
         label: String,
+        asset_ref: Tone3000AssetRef,
     },
     RevertAudition {
         prev_model: Option<PathBuf>,
@@ -100,6 +102,7 @@ pub enum Tone3000Action {
         path: PathBuf,
         label: String,
         is_ir: bool,
+        asset_ref: Tone3000AssetRef,
     },
     LoadSavedAsset {
         path: PathBuf,
@@ -344,6 +347,7 @@ impl Tone3000State {
                     is_full_rig,
                     path,
                     purpose,
+                    asset_ref,
                 } => {
                     if self.busy_model.is_some_and(|(id, _)| id == model_id) {
                         self.busy_model = None;
@@ -353,12 +357,17 @@ impl Tone3000State {
                             self.auditioning_model_id = Some(model_id);
                             self.auditioning_label = Some(title.clone());
                             if is_ir {
-                                actions.push(Tone3000Action::AuditionIr { path, label: title });
+                                actions.push(Tone3000Action::AuditionIr {
+                                    path,
+                                    label: title,
+                                    asset_ref,
+                                });
                             } else {
                                 actions.push(Tone3000Action::AuditionModel {
                                     path,
                                     label: title,
                                     is_full_rig,
+                                    asset_ref,
                                 });
                             }
                         }
@@ -370,6 +379,7 @@ impl Tone3000State {
                                 path,
                                 label: title,
                                 is_ir,
+                                asset_ref,
                             });
                         }
                     }
@@ -392,7 +402,9 @@ impl Tone3000State {
                     path,
                     label,
                     is_full_rig,
+                    asset_ref,
                 } => {
+                    session.register_tone3000_asset(&path, asset_ref);
                     session.controller.load_model(Some(path));
                     if is_full_rig && session.params.cab_enabled {
                         session.params.cab_enabled = false;
@@ -400,7 +412,12 @@ impl Tone3000State {
                     }
                     session.set_toast(format!("Auditioning: {label}"));
                 }
-                Tone3000Action::AuditionIr { path, label } => {
+                Tone3000Action::AuditionIr {
+                    path,
+                    label,
+                    asset_ref,
+                } => {
+                    session.register_tone3000_asset(&path, asset_ref);
                     if !session.params.cab_enabled {
                         session.params.cab_enabled = true;
                         session.params_dirty = true;
@@ -416,7 +433,13 @@ impl Tone3000State {
                     session.controller.load_ir(prev_ir);
                     session.set_toast("Reverted to previous Amp/Cab");
                 }
-                Tone3000Action::SavedToLibrary { path, label, is_ir } => {
+                Tone3000Action::SavedToLibrary {
+                    path,
+                    label,
+                    is_ir,
+                    asset_ref,
+                } => {
+                    session.register_tone3000_asset(&path, asset_ref);
                     self.refresh_user_library();
                     if is_ir {
                         if !session.params.cab_enabled {

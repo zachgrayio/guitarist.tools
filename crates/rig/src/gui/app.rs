@@ -71,6 +71,8 @@ enum AddBlockTab {
 struct GuiState {
     show_audio_settings: bool,
     show_add_pedal: bool,
+    show_save_preset: bool,
+    save_preset_name: String,
     add_block_tab: AddBlockTab,
     plugin_search: String,
     plugin_param_filter: String,
@@ -105,6 +107,8 @@ impl RigGuiApp {
             ui: GuiState {
                 show_audio_settings: false,
                 show_add_pedal: false,
+                show_save_preset: false,
+                save_preset_name: String::new(),
                 add_block_tab: AddBlockTab::Pedals,
                 plugin_search: String::new(),
                 plugin_param_filter: String::new(),
@@ -194,9 +198,25 @@ impl GuiFrame<'_> {
     }
 
     fn save_preset_dialog(&mut self) {
+        let default_slug: String = self
+            .preset_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let default_file = format!("{}.json", default_slug.trim_matches('-'));
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Rig Preset JSON", &["json"])
-            .set_file_name("my-nam-rig.json")
+            .set_file_name(if default_file == ".json" {
+                "my-nam-rig.json".to_string()
+            } else {
+                default_file
+            })
             .save_file()
         else {
             return;
@@ -206,14 +226,13 @@ impl GuiFrame<'_> {
             .and_then(|s| s.to_str())
             .unwrap_or("Preset")
             .to_string();
-        let preset = self.build_preset(name.clone());
+        let preset = self.build_preset(name);
         match serde_json::to_string_pretty(&preset)
             .map_err(|e| format!("Serialize error: {e}"))
             .and_then(|json| std::fs::write(&path, json).map_err(|e| format!("Write error: {e}")))
         {
             Ok(()) => {
-                self.preset_name = name;
-                self.set_toast(format!("Saved preset {}", path.display()));
+                self.set_toast(format!("Exported preset {}", path.display()));
             }
             Err(err) => self.last_error = Some(err),
         }
@@ -257,9 +276,13 @@ impl eframe::App for RigGuiApp {
         frame.t3k.poll_and_apply(frame.session);
         frame.handle_screenshot_capture(ctx);
 
+        let any_plugin_ui_open = frame
+            .chain
+            .iter()
+            .any(|b| matches!(b, ChainBlock::Plugin(p) if frame.is_plugin_ui_open(p.id)));
         if frame.status.running || frame.busy_audio {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if frame.ui.dual_mode {
+        } else if frame.ui.dual_mode || any_plugin_ui_open {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else if frame.t3k.open_gui {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -293,6 +316,7 @@ impl eframe::App for RigGuiApp {
 
         frame.render_audio_settings_window(ctx);
         frame.render_add_pedal_window(ctx);
+        frame.render_save_preset_window(ctx);
         frame.render_tuner_window(ctx);
         let active_model = frame.active_model_path.clone();
         let active_ir = frame.active_ir_path.clone();
@@ -391,12 +415,100 @@ impl GuiFrame<'_> {
                     ui.separator();
 
                     // Preset selector pill
+                    let preset_pill = if self.active_user_preset_path.is_some() {
+                        format!("★ {}", self.preset_name)
+                    } else {
+                        self.preset_name.clone()
+                    };
                     ui.menu_button(
-                        RichText::new(&self.preset_name)
+                        RichText::new(preset_pill)
                             .strong()
                             .size(12.0)
                             .color(TEXT_PRIMARY),
                         |ui| {
+                            ui.set_min_width(240.0);
+                            let is_user_preset = self.active_user_preset_path.is_some();
+                            if ui
+                                .add_enabled(
+                                    is_user_preset,
+                                    egui::Button::new(if is_user_preset {
+                                        format!("Save \"{}\"", self.preset_name)
+                                    } else {
+                                        "Save (Factory Read-Only)".to_string()
+                                    }),
+                                )
+                                .on_disabled_hover_text(
+                                    "Factory and checked-in presets are read-only — use Save As New Preset",
+                                )
+                                .clicked()
+                            {
+                                if let Err(err) = self.overwrite_active_user_preset() {
+                                    self.last_error = Some(err);
+                                }
+                                ui.close_menu();
+                            }
+                            if ui.button("Save As New Preset...").clicked() {
+                                self.ui.save_preset_name = if is_user_preset {
+                                    format!("{} Copy", self.preset_name)
+                                } else {
+                                    format!("{} Custom", self.preset_name)
+                                };
+                                self.ui.show_save_preset = true;
+                                ui.close_menu();
+                            }
+
+                            let user_list = self.user_presets.clone();
+                            let active_path = self.active_user_preset_path.clone();
+                            if !user_list.is_empty() {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("USER PRESETS")
+                                        .size(9.5)
+                                        .strong()
+                                        .color(ACCENT_AMBER),
+                                );
+                                for up in &user_list {
+                                    let is_active = active_path.as_ref() == Some(&up.path);
+                                    ui.horizontal(|ui| {
+                                        let label = if is_active {
+                                            format!("● {}", up.name)
+                                        } else {
+                                            up.name.clone()
+                                        };
+                                        if ui
+                                            .button(RichText::new(label).color(if is_active {
+                                                ACCENT_CYAN
+                                            } else {
+                                                TEXT_PRIMARY
+                                            }))
+                                            .clicked()
+                                        {
+                                            if let Err(err) = self.load_user_preset(&up.path) {
+                                                self.last_error = Some(err);
+                                            }
+                                            ui.close_menu();
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui
+                                                .small_button(RichText::new("×").color(ACCENT_RED))
+                                                .on_hover_text("Delete user preset")
+                                                .clicked()
+                                                && let Err(err) = self.delete_user_preset(&up.path)
+                                            {
+                                                self.last_error = Some(err);
+                                            }
+                                        });
+                                    });
+                                }
+                            }
+
+                            ui.separator();
+                            ui.label(
+                                RichText::new("FACTORY PRESETS (READ-ONLY)")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
                             if ui.button("5153 Modern High-Gain").clicked() {
                                 self.load_starter_rig(
                                     "5153 Modern High-Gain",
@@ -428,11 +540,11 @@ impl GuiFrame<'_> {
                                 ui.close_menu();
                             }
                             ui.separator();
-                            if ui.button("Load Preset JSON...").clicked() {
+                            if ui.button("Import Preset JSON...").clicked() {
                                 self.load_preset_dialog();
                                 ui.close_menu();
                             }
-                            if ui.button("Save Preset JSON...").clicked() {
+                            if ui.button("Export Preset JSON...").clicked() {
                                 self.save_preset_dialog();
                                 ui.close_menu();
                             }
@@ -3317,5 +3429,117 @@ impl GuiFrame<'_> {
             open = false;
         }
         self.ui.show_add_pedal = open;
+    }
+
+    fn render_save_preset_window(&mut self, ctx: &egui::Context) {
+        if !self.ui.show_save_preset {
+            return;
+        }
+        let mut open = self.ui.show_save_preset;
+        let mut commit = false;
+        let mut cancel = false;
+        let model_t3k = self.lookup_tone3000_asset(self.active_model_path.as_deref());
+        let ir_t3k = self.lookup_tone3000_asset(self.active_ir_path.as_deref());
+        let plugin_count = self
+            .chain
+            .iter()
+            .filter(|b| matches!(b, ChainBlock::Plugin(_)))
+            .count();
+
+        egui::Window::new("Save As New User Preset")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Preset Name")
+                        .size(11.0)
+                        .strong()
+                        .color(TEXT_SECONDARY),
+                );
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.ui.save_preset_name)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("e.g. Modern Lead + Petrucci"),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Saves to {} (factory presets are never overwritten).",
+                        rig_session::user_presets_dir().display()
+                    ))
+                    .size(10.0)
+                    .color(TEXT_MUTED),
+                );
+                if plugin_count > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "• Captures full binary state for {plugin_count} VST3 plugin(s)"
+                        ))
+                        .size(10.5)
+                        .color(ACCENT_PLUGIN),
+                    );
+                }
+                if let Some(ref info) = model_t3k {
+                    ui.label(
+                        RichText::new(format!(
+                            "• Embeds TONE3000 Amp ID: tone #{} / model #{}",
+                            info.tone_id, info.model_id
+                        ))
+                        .size(10.5)
+                        .color(ACCENT_CYAN),
+                    );
+                }
+                if let Some(ref info) = ir_t3k {
+                    ui.label(
+                        RichText::new(format!(
+                            "• Embeds TONE3000 Cab IR ID: tone #{} / model #{}",
+                            info.tone_id, info.model_id
+                        ))
+                        .size(10.5)
+                        .color(ACCENT_CYAN),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let can_save = !self.ui.save_preset_name.trim().is_empty();
+                        if ui
+                            .add_enabled(
+                                can_save,
+                                egui::Button::new(
+                                    RichText::new("Save New Preset")
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .fill(Color32::from_rgb(20, 83, 45)),
+                            )
+                            .clicked()
+                        {
+                            commit = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+
+        if cancel {
+            open = false;
+        }
+        if commit && !self.ui.save_preset_name.trim().is_empty() {
+            let name = self.ui.save_preset_name.trim().to_string();
+            match self.save_as_new_user_preset(name) {
+                Ok(_) => open = false,
+                Err(err) => self.last_error = Some(err),
+            }
+        }
+        self.ui.show_save_preset = open;
     }
 }

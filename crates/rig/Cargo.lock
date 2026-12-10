@@ -2839,7 +2839,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 [[package]]
 name = "rack"
 version = "0.4.8"
-source = "git+https://github.com/zachgrayio/rack.git?rev=409407807d1ed5c325874f8344dd27f970ec92e3#409407807d1ed5c325874f8344dd27f970ec92e3"
+source = "git+https://github.com/zachgrayio/rack.git?rev=d5d6cf280b26b347d44ddb9821e151b4d315b301#d5d6cf280b26b347d44ddb9821e151b4d315b301"
 dependencies = [
  "cc",
  "smallvec",
@@ -3054,6 +3054,7 @@ dependencies = [
 name = "rig-session"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "crossbeam-channel",
  "dirs",
  "rig-core",

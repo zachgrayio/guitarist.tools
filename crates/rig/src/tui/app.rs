@@ -234,6 +234,19 @@ pub struct ParamHit {
     pub bar_rect: Rect,
 }
 
+#[derive(Debug, Clone)]
+pub enum PresetRowKind {
+    OverwriteActive,
+    SaveAsNew,
+    UserPreset(std::path::PathBuf),
+    Starter(usize),
+    ImportJson,
+    ExportJson,
+    BrowseNam,
+    BrowseIr,
+    OpenTone3000,
+}
+
 pub struct TuiApp {
     /// 32-slot grid projection holding `ChainBlock::id()`s from `RigSession::chain`.
     pub slots: [Option<u64>; GRID_SLOTS],
@@ -274,6 +287,8 @@ pub struct TuiApp {
     pub audio_cursor: usize,
     pub tuner_cursor: usize,
     pub preset_cursor: usize,
+    pub preset_naming: bool,
+    pub preset_name_input: String,
     pub t3k_ui: T3kTuiState,
 
     pub should_quit: bool,
@@ -314,6 +329,8 @@ impl TuiApp {
             audio_cursor: 0,
             tuner_cursor: 0,
             preset_cursor: 0,
+            preset_naming: false,
+            preset_name_input: String::new(),
             t3k_ui: T3kTuiState::default(),
             should_quit: false,
         };
@@ -1005,20 +1022,140 @@ impl TuiApp {
         }
     }
 
+    pub fn preset_modal_rows(session: &RigSession) -> Vec<(String, String, PresetRowKind)> {
+        let mut rows = Vec::new();
+        let is_user = session.active_user_preset_path.is_some();
+        rows.push((
+            "Save".to_string(),
+            if is_user {
+                format!("Overwrite \"{}\"", session.preset_name)
+            } else {
+                "Save (Factory Read-Only — use Save As New)".to_string()
+            },
+            PresetRowKind::OverwriteActive,
+        ));
+        rows.push((
+            "New Preset".to_string(),
+            "Save As New User Preset...".to_string(),
+            PresetRowKind::SaveAsNew,
+        ));
+        for up in &session.user_presets {
+            let active = session.active_user_preset_path.as_ref() == Some(&up.path);
+            let label = if active {
+                format!("● {}  [d: del]", up.name)
+            } else {
+                format!("{}  [d: del]", up.name)
+            };
+            rows.push((
+                "User Preset".to_string(),
+                label,
+                PresetRowKind::UserPreset(up.path.clone()),
+            ));
+        }
+        rows.push((
+            "Factory".to_string(),
+            "5153 Modern High-Gain".to_string(),
+            PresetRowKind::Starter(0),
+        ));
+        rows.push((
+            "Factory".to_string(),
+            "JCM800 Classic Crunch".to_string(),
+            PresetRowKind::Starter(1),
+        ));
+        rows.push((
+            "Factory".to_string(),
+            "Deluxe Clean + Chorus".to_string(),
+            PresetRowKind::Starter(2),
+        ));
+        rows.push((
+            "Preset File".to_string(),
+            "Import Preset JSON...".to_string(),
+            PresetRowKind::ImportJson,
+        ));
+        rows.push((
+            "Preset File".to_string(),
+            "Export Preset JSON...".to_string(),
+            PresetRowKind::ExportJson,
+        ));
+        rows.push((
+            "Amp Model".to_string(),
+            "Browse .nam Capture...".to_string(),
+            PresetRowKind::BrowseNam,
+        ));
+        rows.push((
+            "Cabinet IR".to_string(),
+            "Browse .wav / .flac IR...".to_string(),
+            PresetRowKind::BrowseIr,
+        ));
+        rows.push((
+            "TONE3000".to_string(),
+            "Open Cloud Library & Live Audition...".to_string(),
+            PresetRowKind::OpenTone3000,
+        ));
+        rows
+    }
+
     fn handle_presets_key(
         &mut self,
         key: KeyEvent,
         session: &mut RigSession,
         t3k: &mut Tone3000State,
     ) {
-        const PRESET_ROWS: usize = 8;
+        if self.preset_naming {
+            match key.code {
+                KeyCode::Esc => {
+                    self.preset_naming = false;
+                    self.preset_name_input.clear();
+                }
+                KeyCode::Backspace => {
+                    self.preset_name_input.pop();
+                }
+                KeyCode::Enter => {
+                    let name = self.preset_name_input.trim().to_string();
+                    if !name.is_empty() {
+                        match session.save_as_new_user_preset(name) {
+                            Ok(_) => {
+                                self.preset_naming = false;
+                                self.preset_name_input.clear();
+                                self.modal = ModalOverlay::None;
+                            }
+                            Err(err) => session.last_error = Some(err),
+                        }
+                    }
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && self.preset_name_input.chars().count() < 48 =>
+                {
+                    self.preset_name_input.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let rows = Self::preset_modal_rows(session);
+        let max_idx = rows.len().saturating_sub(1);
+        self.preset_cursor = self.preset_cursor.min(max_idx);
+
         match key.code {
             KeyCode::Esc | KeyCode::Char('f' | 'F') => self.modal = ModalOverlay::None,
             KeyCode::Up => {
                 self.preset_cursor = self.preset_cursor.saturating_sub(1);
             }
             KeyCode::Down => {
-                self.preset_cursor = (self.preset_cursor + 1).min(PRESET_ROWS - 1);
+                self.preset_cursor = (self.preset_cursor + 1).min(max_idx);
+            }
+            KeyCode::Char('d' | 'D') => {
+                if let Some((_, _, PresetRowKind::UserPreset(path))) = rows.get(self.preset_cursor)
+                {
+                    if let Err(err) = session.delete_user_preset(path) {
+                        session.last_error = Some(err);
+                    }
+                    let new_len = Self::preset_modal_rows(session).len();
+                    self.preset_cursor = self.preset_cursor.min(new_len.saturating_sub(1));
+                }
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 let idx = self.preset_cursor;
@@ -1034,40 +1171,90 @@ impl TuiApp {
         session: &mut RigSession,
         t3k: &mut Tone3000State,
     ) {
-        self.modal = ModalOverlay::None;
-        match idx {
-            0 => session.load_starter_rig(
-                "5153 Modern High-Gain",
-                "5153",
-                "mesa",
-                &["ts808"],
-                &["delay", "reverb"],
-            ),
-            1 => session.load_starter_rig(
-                "JCM800 Classic Crunch",
-                "jcm",
-                "celestion",
-                &["klon"],
-                &["reverb"],
-            ),
-            2 => session.load_starter_rig(
-                "Deluxe Clean + Chorus",
-                "deluxe-a2",
-                "eminence",
-                &["comp"],
-                &["chorus", "reverb"],
-            ),
-            3 => browse_preset_json(session),
-            4 => save_preset_json(session),
-            5 => browse_nam_model(session),
-            6 => browse_cab_ir(session),
-            7 => {
-                self.open_tone3000(t3k, T3kFormatFilter::Nam);
-                return;
+        let rows = Self::preset_modal_rows(session);
+        let Some((_, _, kind)) = rows.into_iter().nth(idx) else {
+            return;
+        };
+        match kind {
+            PresetRowKind::OverwriteActive => {
+                if let Err(err) = session.overwrite_active_user_preset() {
+                    session.set_toast(err);
+                } else {
+                    self.modal = ModalOverlay::None;
+                }
             }
-            _ => {}
+            PresetRowKind::SaveAsNew => {
+                self.preset_naming = true;
+                self.preset_name_input = if session.active_user_preset_path.is_some() {
+                    format!("{} Copy", session.preset_name)
+                } else {
+                    format!("{} Custom", session.preset_name)
+                };
+            }
+            PresetRowKind::UserPreset(path) => {
+                self.modal = ModalOverlay::None;
+                if let Err(err) = session.load_user_preset(&path) {
+                    session.last_error = Some(err);
+                } else {
+                    self.sync_slots_from_session(session);
+                }
+            }
+            PresetRowKind::Starter(0) => {
+                self.modal = ModalOverlay::None;
+                session.load_starter_rig(
+                    "5153 Modern High-Gain",
+                    "5153",
+                    "mesa",
+                    &["ts808"],
+                    &["delay", "reverb"],
+                );
+                self.sync_slots_from_session(session);
+            }
+            PresetRowKind::Starter(1) => {
+                self.modal = ModalOverlay::None;
+                session.load_starter_rig(
+                    "JCM800 Classic Crunch",
+                    "jcm",
+                    "celestion",
+                    &["klon"],
+                    &["reverb"],
+                );
+                self.sync_slots_from_session(session);
+            }
+            PresetRowKind::Starter(_) => {
+                self.modal = ModalOverlay::None;
+                session.load_starter_rig(
+                    "Deluxe Clean + Chorus",
+                    "deluxe-a2",
+                    "eminence",
+                    &["comp"],
+                    &["chorus", "reverb"],
+                );
+                self.sync_slots_from_session(session);
+            }
+            PresetRowKind::ImportJson => {
+                self.modal = ModalOverlay::None;
+                browse_preset_json(session);
+                self.sync_slots_from_session(session);
+            }
+            PresetRowKind::ExportJson => {
+                self.modal = ModalOverlay::None;
+                save_preset_json(session);
+                self.sync_slots_from_session(session);
+            }
+            PresetRowKind::BrowseNam => {
+                self.modal = ModalOverlay::None;
+                browse_nam_model(session);
+            }
+            PresetRowKind::BrowseIr => {
+                self.modal = ModalOverlay::None;
+                browse_cab_ir(session);
+            }
+            PresetRowKind::OpenTone3000 => {
+                self.modal = ModalOverlay::None;
+                self.open_tone3000(t3k, T3kFormatFilter::Nam);
+            }
         }
-        self.sync_slots_from_session(session);
     }
 
     fn handle_tuner_key(&mut self, key: KeyEvent, session: &mut RigSession) {
@@ -1817,6 +2004,8 @@ impl TuiApp {
                     if self.modal == ModalOverlay::Tuner {
                         self.close_tuner_modal(session);
                     } else {
+                        self.preset_naming = false;
+                        self.preset_name_input.clear();
                         self.modal = ModalOverlay::None;
                     }
                     return;
@@ -1966,7 +2155,8 @@ impl TuiApp {
                     }
                 }
                 ModalOverlay::Presets => {
-                    self.preset_cursor = (self.preset_cursor + 1).min(7);
+                    let max_idx = Self::preset_modal_rows(session).len().saturating_sub(1);
+                    self.preset_cursor = (self.preset_cursor + 1).min(max_idx);
                 }
                 ModalOverlay::Help | ModalOverlay::Tone3000 | ModalOverlay::None => {}
             },
@@ -2004,14 +2194,13 @@ fn save_preset_json(session: &mut RigSession) {
         .and_then(|s| s.to_str())
         .unwrap_or("Preset")
         .to_string();
-    let preset = session.build_preset(name.clone());
+    let preset = session.build_preset(name);
     match serde_json::to_string_pretty(&preset)
         .map_err(|e| format!("Serialize error: {e}"))
         .and_then(|json| std::fs::write(&path, json).map_err(|e| format!("Write error: {e}")))
     {
         Ok(()) => {
-            session.preset_name = name;
-            session.set_toast(format!("Saved preset {}", path.display()));
+            session.set_toast(format!("Exported preset {}", path.display()));
         }
         Err(err) => session.last_error = Some(err),
     }

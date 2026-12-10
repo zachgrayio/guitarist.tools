@@ -13,6 +13,7 @@ plugins = ["rig-core/plugins"]
 [dependencies]
 rig-core = { path = "../rig-core" }
 crossbeam-channel = "0.5.17"
+base64 = "0.22"
 dirs = "6.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

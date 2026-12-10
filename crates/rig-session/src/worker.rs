@@ -140,6 +140,16 @@ impl RigController {
         self.engine.is_external_plugin_ui_open(slot_id)
     }
 
+    #[must_use]
+    pub fn drain_plugin_param_updates(&self) -> Vec<(u64, Vec<(usize, f32)>)> {
+        self.engine.drain_external_plugin_param_updates()
+    }
+
+    #[must_use]
+    pub fn snapshot_plugin_state(&self, slot_id: u64) -> Option<Vec<u8>> {
+        self.engine.snapshot_external_plugin_state(slot_id)
+    }
+
     pub fn set_params(&self, params: RigParams) {
         let _ = self.engine.set_params(params);
     }

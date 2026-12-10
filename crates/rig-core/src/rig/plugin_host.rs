@@ -143,6 +143,9 @@ pub struct ExternalPluginSpec {
     /// Optional factory preset number applied on load.
     #[serde(default)]
     pub preset_number: Option<i32>,
+    /// Optional raw VST3/AU binary state blob restored on load/audio-restart before param overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_bytes: Option<Vec<u8>>,
     /// Normalized parameter overrides `(param_index, value)` applied on load/replay.
     #[serde(default)]
     pub params: Vec<(usize, f32)>,
@@ -183,6 +186,13 @@ impl ExternalPluginGuiHandle {
     }
 
     /// Closes the plugin's native UI window if currently open.
+    #[cfg_attr(
+        not(all(feature = "plugins", not(target_vendor = "apple"))),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "Calls non-const VST3 UI thread bridge when plugins feature is enabled"
+        )
+    )]
     pub fn close(&self) {
         #[cfg(all(feature = "plugins", not(target_vendor = "apple")))]
         {
@@ -193,6 +203,13 @@ impl ExternalPluginGuiHandle {
 
     /// Returns `true` while the plugin's native UI window is open.
     #[must_use]
+    #[cfg_attr(
+        not(all(feature = "plugins", not(target_vendor = "apple"))),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "Reads atomic open state when plugins feature is enabled"
+        )
+    )]
     pub fn is_open(&self) -> bool {
         #[cfg(all(feature = "plugins", not(target_vendor = "apple")))]
         {
@@ -201,6 +218,43 @@ impl ExternalPluginGuiHandle {
         #[cfg(not(all(feature = "plugins", not(target_vendor = "apple"))))]
         {
             false
+        }
+    }
+
+    /// Drains `(param_index, normalized_value)` edits made inside the plugin's native editor UI.
+    #[must_use]
+    #[cfg_attr(
+        not(all(feature = "plugins", not(target_vendor = "apple"))),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "Drains FFI parameter queue when plugins feature is enabled"
+        )
+    )]
+    pub fn drain_param_updates(&self) -> Vec<(usize, f32)> {
+        #[cfg(all(feature = "plugins", not(target_vendor = "apple")))]
+        {
+            self.inner.drain_param_updates()
+        }
+        #[cfg(not(all(feature = "plugins", not(target_vendor = "apple"))))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Snapshots the live plugin's full binary state (component + controller) on the UI thread.
+    pub fn get_state(&self) -> Result<Vec<u8>, String> {
+        #[cfg(all(feature = "plugins", not(target_vendor = "apple")))]
+        {
+            let inner = self.inner.clone();
+            vst3_ui_thread::run_sync(move || {
+                inner
+                    .get_state()
+                    .map_err(|e| format!("Could not read plugin state: {e}"))
+            })?
+        }
+        #[cfg(not(all(feature = "plugins", not(target_vendor = "apple"))))]
+        {
+            Err("Plugin state snapshot requires `--features plugins`".into())
         }
     }
 }
@@ -347,11 +401,17 @@ impl HostedPlugin {
             .initialize(sr, MAX_BLOCK)
             .map_err(|e| format!("Failed to initialize plugin '{}': {e}", spec.name))?;
 
-        if let Some(preset_num) = spec.preset_number {
-            let _ = plugin.load_preset(preset_num);
-        }
-        for &(idx, val) in &spec.params {
-            let _ = plugin.set_parameter(idx, val.clamp(0.0, 1.0));
+        if let Some(ref state) = spec.state_bytes
+            && !state.is_empty()
+        {
+            let _ = plugin.set_state(state);
+        } else {
+            if let Some(preset_num) = spec.preset_number {
+                let _ = plugin.load_preset(preset_num);
+            }
+            for &(idx, val) in &spec.params {
+                let _ = plugin.set_parameter(idx, val.clamp(0.0, 1.0));
+            }
         }
 
         let input_channels = plugin.input_channels();
@@ -603,6 +663,7 @@ mod tests {
             manufacturer: "Valhalla DSP, LLC".into(),
             format: ExternalPluginFormat::Vst3,
             preset_number: Some(1),
+            state_bytes: None,
             params: vec![(0, 0.5), (1, 0.25)],
         };
         let json = serde_json::to_string(&spec).expect("serialize");

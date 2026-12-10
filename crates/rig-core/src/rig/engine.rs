@@ -415,6 +415,13 @@ struct EngineInner {
     status: Arc<Mutex<LiveRigStatus>>,
     meters: Arc<Meters>,
     state: Mutex<RigState>,
+    #[cfg_attr(
+        not(all(feature = "plugins", not(target_vendor = "apple"))),
+        expect(
+            clippy::zero_sized_map_values,
+            reason = "ExternalPluginGuiHandle carries a VST3 handle when plugins are enabled on non-Apple targets"
+        )
+    )]
     plugin_guis: Mutex<HashMap<u64, ExternalPluginGuiHandle>>,
     last_start_cfg: Mutex<Option<LiveRigStartConfig>>,
     /// Serializes `start`, `stop`, and background recovery so a stale recovery can never resurrect
@@ -516,8 +523,27 @@ impl EngineInner {
     }
 
     fn replay_state(&self) -> Result<(), String> {
+        // Snapshot live plugin binary states BEFORE dropping standby/running instances so any
+        // knobs or internal presets edited inside the native VST3 window survive audio restarts.
+        let gui_handles: Vec<(u64, ExternalPluginGuiHandle)> = self
+            .plugin_guis
+            .lock()
+            .ok()
+            .map_or_default(|m| m.iter().map(|(&id, g)| (id, g.clone())).collect());
+        let mut live_states: HashMap<u64, Vec<u8>> = HashMap::new();
+        for (id, gui) in gui_handles {
+            if let Ok(bytes) = gui.get_state() {
+                live_states.insert(id, bytes);
+            }
+        }
+
         let (params, model, ir, pedals, plugins, metronome) = {
             let mut st = self.state.lock().map_err(|_| "lock poisoned")?;
+            for spec in &mut st.plugins {
+                if let Some(bytes) = live_states.remove(&spec.slot_id) {
+                    spec.state_bytes = Some(bytes);
+                }
+            }
             // Close/drop standby plugin instances before re-initializing them at the live device rate.
             st.standby_plugins.clear();
             (
@@ -626,6 +652,13 @@ impl LiveRigEngine {
             status: Arc::new(Mutex::new(LiveRigStatus::default())),
             meters: Arc::clone(&meters),
             state: Mutex::new(RigState::default()),
+            #[cfg_attr(
+                not(all(feature = "plugins", not(target_vendor = "apple"))),
+                expect(
+                    clippy::zero_sized_map_values,
+                    reason = "ExternalPluginGuiHandle carries a VST3 handle when plugins are enabled on non-Apple targets"
+                )
+            )]
             plugin_guis: Mutex::new(HashMap::new()),
             last_start_cfg: Mutex::new(None),
             lifecycle_lock: Mutex::new(()),
@@ -801,6 +834,49 @@ impl LiveRigEngine {
             .ok()
             .and_then(|map| map.get(&slot_id).map(ExternalPluginGuiHandle::is_open))
             .unwrap_or(false)
+    }
+
+    /// Drains normalized parameter edits made inside open native VST3 editor windows for all slots
+    /// and updates the saved replay state so audio restarts preserve them.
+    #[must_use]
+    pub fn drain_external_plugin_param_updates(&self) -> Vec<(u64, Vec<(usize, f32)>)> {
+        let mut out = Vec::new();
+        if let Ok(map) = self.inner.plugin_guis.lock() {
+            for (&slot_id, handle) in map.iter() {
+                let updates = handle.drain_param_updates();
+                if !updates.is_empty() {
+                    out.push((slot_id, updates));
+                }
+            }
+        }
+        if !out.is_empty()
+            && let Ok(mut st) = self.inner.state.lock()
+        {
+            for (slot_id, updates) in &out {
+                if let Some(spec) = st.plugins.iter_mut().find(|p| p.slot_id == *slot_id) {
+                    for &(idx, val) in updates {
+                        if let Some(entry) = spec.params.iter_mut().find(|(i, _)| *i == idx) {
+                            entry.1 = val;
+                        } else {
+                            spec.params.push((idx, val));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Snapshots a hosted plugin's full binary state (component + controller) for preset saving.
+    #[must_use]
+    pub fn snapshot_external_plugin_state(&self, slot_id: u64) -> Option<Vec<u8>> {
+        let handle = self
+            .inner
+            .plugin_guis
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&slot_id).cloned())?;
+        handle.get_state().ok()
     }
 
     /// Removes a hosted external plugin slot from the rig (dropping it off the audio thread).
@@ -1610,7 +1686,7 @@ mod tests {
         let pedal = |kind: &str, position: &str| PedalSpec {
             kind: kind.into(),
             position: position.into(),
-            params: std::collections::HashMap::default(),
+            params: HashMap::default(),
             voicing: crate::rig::pedals::RigVoicing::Guitar,
         };
         engine
@@ -1659,7 +1735,7 @@ mod tests {
             .set_pedals(vec![PedalSpec {
                 kind: "reverb".into(),
                 position: "post".into(),
-                params: std::collections::HashMap::default(),
+                params: HashMap::default(),
                 voicing: crate::rig::pedals::RigVoicing::Guitar,
             }])
             .unwrap();
