@@ -17,7 +17,7 @@ use super::convolver::Convolver;
 use super::filters::{Biquad, BiquadKind, DcBlocker};
 use super::gate::{DEFAULT_INPUT_GATE_DB, INPUT_GATE_MIN_DB, InputNoiseGate};
 use super::pedals::{PedalChain, RigVoicing};
-use super::plugin_host::HostedPlugin;
+use super::plugin_host::{HostTransport, HostedPlugin};
 use super::resampler::RateBridge;
 use crate::metronome::{MetronomeConfig, MetronomeEngine, MetronomeStatus};
 
@@ -180,6 +180,7 @@ pub struct RigChain {
     swap_down: f32,
     swap_up: f32,
     metronome: MetronomeEngine,
+    project_time_samples: i64,
     #[cfg(test)]
     test_right: Vec<f32>,
 }
@@ -225,6 +226,7 @@ impl RigChain {
             swap_down: 1.0 / (SWAP_DOWN_SEC * sample_rate.max(8000.0)),
             swap_up: 1.0 / (SWAP_UP_SEC * sample_rate.max(8000.0)),
             metronome: MetronomeEngine::new(sr),
+            project_time_samples: 0,
             #[cfg(test)]
             test_right: vec![0.0; MAX_BLOCK],
         };
@@ -377,6 +379,25 @@ impl RigChain {
         let met_cfg = self.metronome.config();
         let start_q = self.metronome.quarter_pos();
         let q_step = (met_cfg.bpm / 60.0) / f64::from(self.sample_rate.max(8_000.0));
+        if !self.plugins.is_empty() {
+            let bar_q = met_cfg.time_sig.bar_quarters().max(0.25);
+            let bar_position_music = (start_q / bar_q).floor() * bar_q;
+            let transport = HostTransport {
+                tempo_bpm: met_cfg.bpm,
+                time_sig_num: i32::from(met_cfg.time_sig.numerator),
+                time_sig_den: i32::from(met_cfg.time_sig.denominator),
+                playing: true,
+                project_time_samples: self.project_time_samples,
+                project_time_music: start_q,
+                bar_position_music,
+            };
+            for plugin in &mut self.plugins {
+                plugin.set_transport(transport);
+            }
+        }
+        self.project_time_samples = self
+            .project_time_samples
+            .saturating_add(i64::try_from(n).unwrap_or(i64::MAX));
         self.process_mono_section(left, start_q, q_step);
         self.pedals.process_post_block(
             left,

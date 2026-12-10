@@ -326,6 +326,19 @@ pub fn scan_external_plugins() -> Result<Vec<ExternalPluginDescriptor>, String> 
     )
 }
 
+/// Musical transport snapshot pushed into hosted VST3 plugins on every audio block so
+/// tempo-synced delays/reverbs/modulators (1/8, 1/8D, 1/16, etc.) lock to the host metronome.
+#[derive(Debug, Clone, Copy)]
+pub struct HostTransport {
+    pub tempo_bpm: f64,
+    pub time_sig_num: i32,
+    pub time_sig_den: i32,
+    pub playing: bool,
+    pub project_time_samples: i64,
+    pub project_time_music: f64,
+    pub bar_position_music: f64,
+}
+
 /// A loaded, initialized plugin instance ready for zero-allocation real-time audio processing.
 #[cfg(feature = "plugins")]
 pub struct HostedPlugin {
@@ -509,6 +522,32 @@ impl HostedPlugin {
         }
     }
 
+    /// Pushes current host BPM, time signature, and beat/bar phase into the plugin's
+    /// VST3 `ProcessContext`. Zero allocations, lock-free on the real-time audio thread.
+    #[cfg_attr(
+        target_vendor = "apple",
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "Calls VST3 set_transport on non-Apple targets"
+        )
+    )]
+    pub fn set_transport(&mut self, transport: HostTransport) {
+        #[cfg(not(target_vendor = "apple"))]
+        if let Some(plugin) = self.plugin.as_mut() {
+            plugin.set_transport(
+                transport.tempo_bpm,
+                transport.time_sig_num,
+                transport.time_sig_den,
+                transport.playing,
+                transport.project_time_samples,
+                transport.project_time_music,
+                transport.bar_position_music,
+            );
+        }
+        #[cfg(target_vendor = "apple")]
+        let _ = transport;
+    }
+
     /// Processes a mono block in-place (for pre-amp grid slots). Zero allocations.
     pub fn process_mono(&mut self, io: &mut [f32]) {
         let n = io.len().min(MAX_BLOCK);
@@ -640,6 +679,8 @@ impl HostedPlugin {
     pub const fn set_parameter(&mut self, _index: usize, _value: f32) {}
 
     pub const fn load_preset(&mut self, _preset_number: i32) {}
+
+    pub const fn set_transport(&mut self, _transport: HostTransport) {}
 
     pub const fn process_mono(&mut self, _io: &mut [f32]) {}
 

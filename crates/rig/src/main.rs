@@ -9,13 +9,70 @@ mod tone3000;
 mod tone3000_vm;
 mod tui;
 
+use std::backtrace::Backtrace;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rig_session::RigSession;
 use tone3000_vm::Tone3000State;
+
+fn rig_log_path() -> PathBuf {
+    dirs::data_local_dir()
+        .or_else(dirs::data_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("guitarist-tools")
+        .join("logs")
+        .join("rig.log")
+}
+
+fn append_log_line(level: &str, msg: &str) {
+    let path = rig_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "[{ts}] [{level}] {msg}");
+    }
+}
+
+fn init_logging(mode: UiMode) {
+    let path = rig_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    // Rotate log if it grows past 2 MiB so logs stay bounded across sessions.
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() > 2 * 1024 * 1024
+    {
+        let prev = path.with_file_name("rig.prev.log");
+        let _ = fs::rename(&path, prev);
+    }
+
+    let plugins_enabled = cfg!(feature = "plugins");
+    append_log_line(
+        "INFO",
+        &format!(
+            "rig starting (pid={}, mode={mode:?}, plugins={plugins_enabled}, log={})",
+            std::process::id(),
+            path.display()
+        ),
+    );
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let bt = Backtrace::force_capture();
+        append_log_line("PANIC", &format!("{info}\n{bt}"));
+        default_hook(info);
+    }));
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UiMode {
@@ -88,6 +145,8 @@ fn main() {
         return;
     }
 
+    init_logging(cli.mode);
+
     let session = Arc::new(Mutex::new(RigSession::new()));
     let tone3000 = Arc::new(Mutex::new(Tone3000State::new()));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -96,11 +155,13 @@ fn main() {
         UiMode::Gui => {
             if let Err(err) = gui::run_gui(session, tone3000, shutdown, cli.screenshot_path, false)
             {
+                append_log_line("ERROR", &format!("GUI error: {err}"));
                 eprintln!("GUI error: {err}");
             }
         }
         UiMode::Tui => {
             if let Err(err) = tui::run_tui(session, tone3000, shutdown, true) {
+                append_log_line("ERROR", &format!("TUI error: {err}"));
                 eprintln!("TUI error: {err}");
             }
         }
@@ -110,6 +171,7 @@ fn main() {
             let tui_shutdown = Arc::clone(&shutdown);
             let tui_handle = thread::spawn(move || {
                 if let Err(err) = tui::run_tui(tui_session, tui_t3k, tui_shutdown, false) {
+                    append_log_line("ERROR", &format!("TUI error: {err}"));
                     eprintln!("TUI error: {err}");
                 }
             });
@@ -121,6 +183,7 @@ fn main() {
                 cli.screenshot_path,
                 true,
             ) {
+                append_log_line("ERROR", &format!("GUI error: {err}"));
                 eprintln!("GUI error: {err}");
             }
 
@@ -131,6 +194,7 @@ fn main() {
             }
         }
     }
+    append_log_line("INFO", "rig exited cleanly");
 }
 
 #[cfg(test)]

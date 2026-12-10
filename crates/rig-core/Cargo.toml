@@ -19,7 +19,7 @@ crossbeam-channel = "0.5.17"
 nam-rs = "0.5"
 realfft = "3.5"
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "flac"] }
-rack = { git = "https://github.com/zachgrayio/rack.git", rev = "d5d6cf280b26b347d44ddb9821e151b4d315b301", optional = true }
+rack = { git = "https://github.com/zachgrayio/rack.git", rev = "aceb16196ca5717a57aaaa579672c5beea50ea5d", optional = true }
 
 [dev-dependencies]
 serde_json = "1.0.154"
